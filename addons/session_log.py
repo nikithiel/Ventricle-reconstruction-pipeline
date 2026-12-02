@@ -24,7 +24,7 @@ import time
 
 import bpy
 
-SCHEMA_VERSION = 3  # 2: valves log width/depth/diameter in mm and the stretch factors instead of radii; 3: plus the valve area check tolerance
+SCHEMA_VERSION = 4  # 2: valves log width/depth/diameter in mm and the stretch factors instead of radii; 3: plus the valve area check tolerance; 4: Connect builds the Übergang of approaches 3 and 4 anew, log content unchanged
 LOG_DIRNAME = "Session_Logs"
 FULL_LOG_NAME = "gvr_settings.json"
 ROTATION_LOG_NAME = "gvr_rotation.json"

@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SCHEMAS = (1, 2, 3)
+SCHEMAS = (1, 2, 3, 4)
 LOG_KINDS = {"export": "Export log", "session_close": "Session log", "rotate": "Rotation log"}
 
 TODO_VALVE_SIZES = "Calculate valve sizes"
@@ -82,7 +82,7 @@ class SettingsLogError(Exception):
 class LoadPlan:
     values: dict  # property -> new value, in panel order
     header: list  # case, file, kind of log, date, number of values
-    notes: list = field(default_factory=list)  # the schema 1 note
+    notes: list = field(default_factory=list)  # schema 1, Übergang before schema 4, rotation log of another folder
     kept: list = field(default_factory=list)  # what keeps its current value, with the reason
     todo: list = field(default_factory=list)  # the next steps
     changes: list = field(default_factory=list)  # 'property: old -> new' for the console
@@ -438,6 +438,10 @@ def _plan_settings(data, current, plan):
     if r_target is not _MISSING and not _same(r_target, current.get("valve_R_target")):
         plan.kept.append(f"valves.R_target: {r_target:g} in the log, {current.get('valve_R_target'):g} in the "
                          "scene (model parameter, not loaded)")
+    if data["meta"]["schema_version"] <= 3 and plan.values.get("approach") in (3, 4):
+        plan.notes.append("This log is from before schema 4: Connect builds the Übergang (the band between the apical "
+                          "part and the basal region) of approaches 3 and 4 differently since then, so a new "
+                          "reconstruction differs from the export of this log.")
 
 
 def _plan_sizes(data, plan):

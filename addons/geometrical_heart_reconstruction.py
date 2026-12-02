@@ -13,6 +13,9 @@ bl_info = {
 import bpy
 import numba as nb
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+from scipy.spatial import Delaunay, cKDTree
 import bmesh
 import math
 import mathutils 
@@ -67,6 +70,15 @@ def cons_print(data):
             if area.type == 'CONSOLE':
                 override = {'window': window, 'screen': screen, 'area': area}
                 bpy.ops.console.scrollback_append(override, text=str(data), type="OUTPUT")   
+
+class PipelineError(Exception):
+    """A pipeline step cannot build a clean mesh. The message names the step, the object, what does not fit and what to try."""
+
+def report_error(operator, err):
+    """Show a PipelineError in the System Console and the status bar and cancel the operator"""
+    cons_print(str(err))
+    operator.report({'ERROR'}, str(err))
+    return {'CANCELLED'}
 
 def copy_object(input_name, output_name):
     """Copy object with given name"""
@@ -977,7 +989,9 @@ class MESH_OT_create_basal(bpy.types.Operator):
     bl_label = 'Create basal region of ventricle using the position and angles of the heart valves.'
     def execute(self, context):
         if valve_template_shapes(self, context) is None: return {'CANCELLED'} # Stop before anything is built while imperm templates are left.
-        if not mesh_create_basal(context): return{'CANCELLED'}
+        try:
+            if not mesh_create_basal(context): return{'CANCELLED'}
+        except PipelineError as err: return report_error(self, err)
         return{'FINISHED'} 
 
 """def mesh_create_basal(context, selected_objects):
@@ -1237,6 +1251,8 @@ def connect_valve_orifice_from_reference(context, valve_mode, valve_index, edges
     
 def smooth_basal_region(context, basal, voxel_size):
     """Smooth basal region"""
+    a34 = context.scene.approach == 3 or context.scene.approach == 4
+    if a34: close_valve_gap(basal) # Approach 5 leaves the hole to the edge_face_add of Connect.
     # Set current basal region active and go into edit mode.
     basal.select_set(True)
     bpy.context.view_layer.objects.active = basal
@@ -1264,11 +1280,78 @@ def smooth_basal_region(context, basal, voxel_size):
     select_only_inner_basal_vertices()
     bpy.ops.object.mode_set(mode='EDIT')
     smooth_basal_iterations = 5
-    for i in range(smooth_basal_iterations):
+    for i in range(smooth_basal_iterations + (1 if a34 else 0)): # Approaches 3 and 4 thin the lower edge loop of the smoothed region and smooth once more.
+        if i == smooth_basal_iterations:
+            thin_lower_basal_edge_loop(basal)
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action="DESELECT")
+            bpy.ops.object.vertex_group_set_active(group=str("lower_basal_edge_loop"))
+            bpy.ops.object.vertex_group_select()
+            bpy.ops.mesh.looptools_relax(input='selected', interpolation='linear', iterations='5', regular=True)
+            select_only_inner_basal_vertices()
+            bpy.ops.object.mode_set(mode='EDIT')
         if context.scene.approach == 3 or context.scene.approach == 4: bpy.ops.mesh.remove_doubles(threshold= voxel_size, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
         bpy.ops.mesh.vertices_smooth(factor=0.5, repeat=10)
     bpy.ops.object.mode_set(mode='OBJECT') 
     basal.select_set(False)
+
+def close_valve_gap(basal):
+    """Fill the hole left between the aortic and the mitral valve, so that only the lower basal edge loop stays open.
+
+    The hole appears when the mitral opening cuts into the aortic one. A hole whose rim leaves the valves and
+    their orifices points to a bigger fault, so the step stops instead of patching it.
+    """
+    bpy.ops.object.mode_set(mode='OBJECT') 
+    bm = transfer_data_to_mesh(basal)
+    rim = vertex_group_mask(basal, bm, ("lower_basal_edge_loop",))
+    allowed = vertex_group_mask(basal, bm, ("AV", "MV", "Aortic_orifice", "Mitral_orifice"))
+    open_edges = lambda: [e for e in bm.edges if e.is_boundary and not (rim[e.verts[0].index] and rim[e.verts[1].index])]
+    gap = open_edges()
+    if gap and all(allowed[v.index] for e in gap for v in e.verts):
+        new_faces = bmesh.ops.holes_fill(bm, edges=gap, sides=0)["faces"]
+        bmesh.ops.triangulate(bm, faces=new_faces, quad_method='BEAUTY', ngon_method='BEAUTY') # Built once for all frames, so BEAUTY.
+        gap = open_edges()
+        if not gap:
+            bm.to_mesh(basal.data)
+            basal.data.update()
+    if gap:
+        z = [(basal.matrix_world @ v.co)[2] for e in gap for v in e.verts]
+        bm.free()
+        raise PipelineError(f"Create basal region: '{basal.name}' has {len(gap)} open edges at a height of {min(z):.1f} to "
+                            f"{max(z):.1f} mm besides the lower edge loop, and not only between the valves. Check the position "
+                            "and size of the valves, then press 'Quick reset'.")
+    bm.free()
+
+def thin_lower_basal_edge_loop(basal):
+    """Dissolve evenly spread nodes of the lower basal edge loop until their spacing is about h.
+
+    h is the median edge length of the basal region without the edges at valve nodes and at the loop itself;
+    Connect builds the band with the same spacing. Never two neighbours and never a node next to a valve node.
+    """
+    bpy.ops.object.mode_set(mode='OBJECT') 
+    bm = transfer_data_to_mesh(basal)
+    bm.verts.ensure_lookup_table()
+    rim = vertex_group_mask(basal, bm, ("lower_basal_edge_loop",))
+    valves = vertex_group_mask(basal, bm, ("AV", "MV"))
+    loop = boundary_loop(bm, rim)
+    if loop is None:
+        bm.free()
+        raise PipelineError(f"Create basal region: the lower edge loop of '{basal.name}' is not one closed loop. Check the "
+                            "position and size of the valves, then press 'Quick reset'.")
+    co = np.array([v.co[:] for v in bm.verts])
+    h = median_edge_length(co, mesh_edges(bm), valves | rim)
+    perimeter = np.linalg.norm(co[loop] - co[np.roll(loop, 1)], axis=1).sum()
+    n = len(loop)
+    m = n - max((n + 1) // 2, round(perimeter / h)) # Nodes to dissolve; at most every second one.
+    pick = [bm.verts[i] for i in loop[np.floor((np.arange(max(m, 0)) + 0.5) * n / max(m, 1)).astype(int)]]
+    pick = [v for v in pick if not any(valves[e.other_vert(v).index] for e in v.link_edges)]
+    if pick:
+        bmesh.ops.dissolve_verts(bm, verts=pick)
+        bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 3], quad_method='BEAUTY', ngon_method='BEAUTY')
+    bm.to_mesh(basal.data)
+    bm.free()
+    basal.data.update()
+    cons_print(f"Lower basal edge loop: {n} -> {n - len(pick)} nodes for an edge length of {h:.2f} mm.")
 
 def select_only_inner_basal_vertices():
     """Select all vertices in basal region except valve regions including the orifice edge loop and lower orifice loop"""
@@ -1287,7 +1370,9 @@ class MESH_OT_connect_apical_and_basal(bpy.types.Operator):
     bl_idname = 'heart.connect_apical_and_basal'
     bl_label = 'Connect apical and basal region of ventricle.'
     def execute(self, context):
-        if not mesh_connect_apical_and_basal(context): return {'CANCELLED'}
+        try:
+            if not mesh_connect_apical_and_basal(context): return {'CANCELLED'}
+        except PipelineError as err: return report_error(self, err)
         return {'FINISHED'} 
         
 def mesh_connect_apical_and_basal(context):
@@ -1319,11 +1404,136 @@ def mesh_connect_apical_and_basal(context):
             # Hide current basal region to improve solution speed as Blender does not need to render all objects at the same time.
             curr_basal.select_set(False)
             curr_basal.hide_set(True)
-    # Create initial connection using a reference copy.
-    reference = copy_object(context.scene.reference_object_name, "reference")
-    if not combine_apical_and_basal_region(context, basal_regions, reference, selected_objects): return False
+    if context.scene.approach == 5:
+        # Create initial connection using a reference copy.
+        reference = copy_object(context.scene.reference_object_name, "reference")
+        if not combine_apical_and_basal_region(context, basal_regions, reference, selected_objects): return False
+    else:
+        check_uebergang_rims(context, basal_regions[0], selected_objects) # Before the first frame is changed.
+        reference = copy_object(context.scene.reference_object_name, "reference")
+        combine_with_band(context, basal_regions[0], reference, selected_objects)
     cleanup_basal_region(context) # Cleanup: Delete basal regions.
+    # All frames must be closed and share one topology.
+    bpy.ops.object.select_all(action='DESELECT')
+    for obj in selected_objects: obj.select_set(True)
+    bpy.context.view_layer.objects.active = selected_objects[0]
+    if not check_node_connectivity(context):
+        raise PipelineError("Connect: the node-connectivity check failed (see the System Console). Press 'Quick reset' and "
+                            "try another 'Threshold for basal region removal' or other valve positions.")
     return True
+
+def check_uebergang_rims(context, basal, frames):
+    """Stop before any frame is changed unless the band can be built between the rims of every frame.
+
+    The lower basal edge loop and each upper apical edge loop must be one closed loop, star-shaped about the long
+    axis of the band, and the lower basal edge loop must lie above the upper apical one at every angle.
+    """
+    tip = "Try another 'Threshold for basal region removal' or other valve positions."
+    def rim(obj, group):
+        bm = transfer_data_to_mesh(obj)
+        loop = boundary_loop(bm, vertex_group_mask(obj, bm, (group,)))
+        co = np.array([obj.matrix_world @ v.co for v in bm.verts])
+        bm.free()
+        if loop is None: raise PipelineError(f"Connect: the edge loop '{group}' of '{obj.name}' is not one closed loop. {tip}")
+        return co[loop]
+    lower = rim(basal, "lower_basal_edge_loop")
+    c = rim(bpy.data.objects[context.scene.reference_object_name], "upper_apical_edge_loop")[:, :2].mean(0) # The long axis of the band.
+    if not star_shaped(lower, c):
+        raise PipelineError(f"Connect: the edge loop 'lower_basal_edge_loop' of '{basal.name}' does not go once around the "
+                            f"long axis without turning back. {tip}")
+    for obj in frames:
+        upper = rim(obj, "upper_apical_edge_loop")
+        if not star_shaped(upper, c):
+            raise PipelineError(f"Connect: the edge loop 'upper_apical_edge_loop' of '{obj.name}' does not go once around "
+                                f"the long axis without turning back. {tip}")
+        th = np.concatenate([loop_angles(upper, c), loop_angles(lower, c)]) # Both rims are linear between these angles.
+        if np.any(rim_at(lower, c, th)[:, 2] <= rim_at(upper, c, th)[:, 2]):
+            raise PipelineError(f"Connect: the edge loop 'lower_basal_edge_loop' does not lie above the edge loop "
+                                f"'upper_apical_edge_loop' of '{obj.name}' at every angle. {tip}")
+
+def combine_with_band(context, basal, reference, frames):
+    """Approaches 3 and 4: join every frame with the basal region and fill the Übergang with the band built once on the reference"""
+    for obj in frames:
+        obj.select_set(False)
+        obj.hide_set(True)
+    reference.select_set(False)
+    try:
+        band = build_band(reference, prepare_geometry_for_bridging(reference, basal))
+        bpy.data.objects.remove(reference, do_unlink=True)
+        for obj in frames:
+            n_apical = prepare_geometry_for_bridging(obj, basal)
+            apply_band(obj, band)
+            smooth_uebergang(context, obj, n_apical)
+            obj.hide_set(True)
+    finally:
+        for obj in frames: obj.hide_set(False)
+
+def build_band(obj, n_apical):
+    """Plan the band between the upper apical and the lower basal edge loop of the reference.
+
+    k rows of about h*sqrt(3)/2 and loops with a node spacing of about h, matched by the angle about the long axis
+    and joined like a zipper. Every new node is a fixed blend of two nodes of each rim, so every frame replays the
+    same nodes and triangles and all frames keep one topology.
+    """
+    bm = transfer_data_to_mesh(obj)
+    co = np.array([v.co[:] for v in bm.verts])
+    S = ccw_loop(boundary_loop(bm, vertex_group_mask(obj, bm, ("upper_apical_edge_loop",))), co)
+    U = ccw_loop(boundary_loop(bm, vertex_group_mask(obj, bm, ("lower_basal_edge_loop",))), co)
+    excluded = vertex_group_mask(obj, bm, ("AV", "MV", "lower_basal_edge_loop"))
+    excluded[:n_apical] = True # h comes from the basal region only.
+    h = median_edge_length(co, mesh_edges(bm), excluded)
+    bm.free()
+    c = co[S, :2].mean(0)
+    dense = np.linspace(-np.pi, np.pi, 2049)[:-1]
+    def at(loop, th):
+        a, b, w = rim_blend(co[loop], c, th)
+        return (1 - w)[:, None] * co[loop[a]] + w[:, None] * co[loop[b]]
+    Sd, Ud = at(S, dense), at(U, dense)
+    H = np.median(np.linalg.norm(Ud - Sd, axis=1))
+    k = max(1, round(H / (h * np.sqrt(3) / 2)))
+    n0 = len(co)
+    loops = [(S, loop_angles(co[S], c))]
+    verts = [] # (a, b, wa, c, d, wc, t) per new node
+    for j in range(1, k):
+        t = j / k
+        C = (1 - t) * Sd + t * Ud
+        s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.roll(C, -1, 0) - C, axis=1))])
+        n = max(3, round(s[-1] / h))
+        th = np.interp(np.arange(n) * s[-1] / n, s, np.concatenate([dense, [np.pi]])) # Equal arc length.
+        a, b, wa = rim_blend(co[S], c, th)
+        cc, d, wc = rim_blend(co[U], c, th)
+        verts += [(S[a[i]], S[b[i]], wa[i], U[cc[i]], U[d[i]], wc[i], t) for i in range(n)]
+        loops.append((np.arange(n0 + len(verts) - n, n0 + len(verts)), th))
+    loops.append((U, loop_angles(co[U], c)))
+    faces = []
+    for (lo, tl), (up, tu) in zip(loops[:-1], loops[1:]):
+        ol, ou = np.argsort(tl), np.argsort(tu)
+        lo, tl, up, tu = lo[ol], tl[ol], up[ou], tu[ou]
+        tl2, tu2 = np.concatenate([tl, tl + 2 * np.pi]), np.concatenate([tu, tu + 2 * np.pi])
+        i = j = 0
+        nl, nu = len(lo), len(up)
+        while i < nl or j < nu: # Zipper: advance on the side whose next node comes first around the axis.
+            if j >= nu or (i < nl and tl2[i + 1] <= tu2[j + 1]):
+                faces.append((lo[i % nl], lo[(i + 1) % nl], up[j % nu]))
+                i += 1
+            else:
+                faces.append((lo[i % nl], up[(j + 1) % nu], up[j % nu]))
+                j += 1
+    cons_print(f"Connect: band of {k} rows with an edge length of {h:.2f} mm, {len(verts)} new nodes and {len(faces)} triangles per frame.")
+    return verts, faces
+
+def apply_band(obj, band):
+    """Add the nodes and triangles of the band to a frame joined with the basal region"""
+    verts, faces = band
+    bm = transfer_data_to_mesh(obj)
+    co = np.array([v.co[:] for v in bm.verts])
+    for a, b, wa, c, d, wc, t in verts:
+        bm.verts.new((1 - t) * ((1 - wa) * co[a] + wa * co[b]) + t * ((1 - wc) * co[c] + wc * co[d]))
+    bm.verts.ensure_lookup_table()
+    for f in faces: bm.faces.new([bm.verts[i] for i in f])
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
 
 def combine_apical_and_basal_region(context, basal_regions, reference, selected_objects):
     """Combine the two regions by copying and joining the basal region for each ventricle and connecting the orifice edge loops between these newly joined objects"""
@@ -1389,7 +1599,10 @@ def get_valve_state_index(context, counter, frame_EDV):
     else: return 0
 
 def prepare_geometry_for_bridging(obj, final_basal_region):
-    """Prepare the individual ventricle geometries for the bridging process. The original basal region is removed and the remaining apical region is joined into one object with the reconstructed basal region"""
+    """Prepare the individual ventricle geometries for the bridging process. The original basal region is removed and the remaining apical region is joined into one object with the reconstructed basal region.
+
+    Return the number of apical nodes: after the join they are the first nodes of obj.
+    """
     current_basal = copy_object(final_basal_region.name, 'temp') # Copy basal region for current object.
     # Change selection such that the copy of the basal region is merged into the input-object (obj).
     current_basal.select_set(False)
@@ -1397,15 +1610,18 @@ def prepare_geometry_for_bridging(obj, final_basal_region):
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
     deselect_object_vertices(obj)
-    # Cut basal part of the ventricle.
-    for group in obj.vertex_groups:
-        if group.name == "upper_apical_edge_loop":
-            vg_orifice = group
-            break
-    subdivide_last_edge_loop(obj, vg_orifice) # Apply subdivide to smooth out further connection. 
+    if bpy.context.scene.approach == 5: # The band of approaches 3 and 4 takes the upper apical edge loop as it is.
+        # Cut basal part of the ventricle.
+        for group in obj.vertex_groups:
+            if group.name == "upper_apical_edge_loop":
+                vg_orifice = group
+                break
+        subdivide_last_edge_loop(obj, vg_orifice) # Apply subdivide to smooth out further connection.
+    n_apical = len(obj.data.vertices)
     # Combine both geometries.
     current_basal.select_set(True)
     bpy.ops.object.join()
+    return n_apical
 
 def bridge_edges_reference(context, reference):
     """Connect basal with apical part of the reference ventricle"""
@@ -1523,6 +1739,65 @@ def vertex_group_mask(obj, bm, group_names):
         if not group_ids.isdisjoint(v[deform_layer].keys()): mask[v.index] = True
     return mask
 
+def mesh_edges(bm):
+    """Return the vertex indices of every edge as an (n, 2) array"""
+    return np.array([(e.verts[0].index, e.verts[1].index) for e in bm.edges], dtype=np.int64)
+
+def median_edge_length(co, edges, excluded):
+    """Return the median length of the edges without an end in the boolean mask excluded"""
+    keep = ~excluded[edges[:, 0]] & ~excluded[edges[:, 1]]
+    return float(np.median(np.linalg.norm(co[edges[keep, 0]] - co[edges[keep, 1]], axis=1)))
+
+def boundary_loop(bm, mask):
+    """Return the vertices of mask in walking order along their open edges, or None unless they form one closed loop"""
+    neighbours = {}
+    for e in bm.edges:
+        a, b = e.verts[0].index, e.verts[1].index
+        if mask[a] and mask[b] and e.is_boundary:
+            neighbours.setdefault(a, []).append(b)
+            neighbours.setdefault(b, []).append(a)
+    if len(neighbours) != mask.sum() or any(len(n) != 2 for n in neighbours.values()): return None
+    loop, previous = [next(iter(neighbours))], None
+    while True:
+        a, b = neighbours[loop[-1]]
+        following = b if a == previous else a
+        if following == loop[0]: break
+        previous = loop[-1]
+        loop.append(following)
+    return np.array(loop) if len(loop) == len(neighbours) else None
+
+def ccw_loop(loop, co):
+    """Return the loop counter-clockwise in the top view"""
+    P = co[loop, :2]
+    area = np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1])
+    return loop if area > 0 else loop[::-1]
+
+def loop_angles(P, c):
+    """Return the angle of every point of P about the long axis through c (top view)"""
+    return np.arctan2(P[:, 1] - c[1], P[:, 0] - c[0])
+
+def star_shaped(P, c):
+    """Return True if the closed loop P goes exactly once around c and its angle never turns back"""
+    d = np.diff(loop_angles(np.vstack([P, P[:1]]), c))
+    d = (d + np.pi) % (2 * np.pi) - np.pi
+    if d.sum() < 0: d = -d
+    return bool(np.all(d > 0) and abs(d.sum() - 2 * np.pi) < 1e-6)
+
+def rim_blend(P, c, th):
+    """For every angle th: the indices a, b of the edge of the star-shaped loop P that the ray from c crosses, and the weight of b"""
+    ang = loop_angles(P, c)
+    o = np.argsort(ang)
+    a_s = ang[o]
+    ext, idx = np.concatenate([a_s - 2 * np.pi, a_s, a_s + 2 * np.pi]), np.concatenate([o, o, o])
+    th = (th + np.pi) % (2 * np.pi) - np.pi
+    j = np.searchsorted(ext, th, side='right') - 1
+    return idx[j], idx[j + 1], (th - ext[j]) / (ext[j + 1] - ext[j])
+
+def rim_at(P, c, th):
+    """Return the points of the star-shaped loop P at the angles th"""
+    a, b, w = rim_blend(P, c, th)
+    return (1 - w)[:, None] * P[a] + w[:, None] * P[b]
+
 def cosine_fade_weights(depth, fade_depth):
     """Return the smoothing weight of every vertex: 1 at and above the cut, cosine ramp down to 0 below it.
 
@@ -1605,6 +1880,124 @@ def smooth_connection_and_basal_region(context, obj, smoothing_iter_factor):
     bm.select_flush(True)
     bm.to_mesh(obj.data)
     bm.free()
+
+# Smoothing of the Übergang in approaches 3 and 4. Fixed, not settings, and so far only tried on the example case.
+HINGE_ZONE = 2.5 # mm: fixed nodes this close to a valve node keep their position but not their slope, so the wall bends there like a hinge.
+FOURIER_DEGREE = 6 # Smoothness of the two fixed rims of the loft around the long axis.
+RELAX_STEPS = 20 # Steps of the tangential relaxation that evens out the triangles after the solve without changing the shape.
+RELAX_DEPTH = 1.0 # mm: apical nodes down to this depth below the cut take part in the relaxation.
+AXIS_WINDOW = (22.0, 4.0) # mm below the cut: the apical nodes in this window give the long axis; the wall there is straight.
+
+def smooth_uebergang(context, obj, n_apical):
+    """Smooth the Übergang of a frame by bending only the radius of the free nodes about the long axis.
+
+    Free are the nodes of the basal region and the band below the lowest valve node, the apical nodes above the
+    cut and the wall outside the Klappenfeld (top view hull of the valve nodes); valve nodes are never free. The
+    deviation of the radius from a loft between the fixed rims is made as unbent as possible (biharmonic, with a
+    tension that keeps the bend within (V - T) / 2 above the cut). Angle and height of every node stay.
+    """
+    scene = context.scene
+    T, V = scene.remove_basal_threshold, scene.min_valves
+    tip = "Press 'Quick reset' and try another 'Threshold for basal region removal' or other valve positions."
+    deselect_object_vertices(obj)
+    bm = transfer_data_to_mesh(obj)
+    bm.verts.ensure_lookup_table()
+    Mw = np.array(obj.matrix_world)
+    local = np.array([v.co[:] for v in bm.verts], dtype=np.float64)
+    X = local @ Mw[:3, :3].T + Mw[:3, 3]
+    n = len(X)
+    t = np.array([[v.index for v in f.verts] for f in bm.faces], dtype=np.int64)
+    valves = vertex_group_mask(obj, bm, ("AV", "MV"))
+    apical = np.arange(n) < n_apical
+    free = ~valves & ((~apical & (X[:, 2] < V)) | (apical & (X[:, 2] > T)))
+    free |= ~valves & ~apical & (Delaunay(X[valves, :2]).find_simplex(X[:, :2]) < 0) # The wall outside the Klappenfeld.
+    window = apical & (X[:, 2] > T - AXIS_WINDOW[0]) & (X[:, 2] < T - AXIS_WINDOW[1])
+    if not window.any():
+        raise PipelineError(f"Connect: '{obj.name}' has no apical node {AXIS_WINDOW[1]:g} to {AXIS_WINDOW[0]:g} mm below the cut "
+                            f"to find the long axis for the smoothing of the Übergang. {tip}")
+    c = X[window, :2].mean(0)
+    q = X[:, :2] - c
+    r, th = np.hypot(q[:, 0], q[:, 1]), np.arctan2(q[:, 1], q[:, 0])
+    # The loft runs straight between the fixed neighbours of the free region, below (apical) and above (basal).
+    e = triangle_edges(t)
+    ring = np.zeros(n, bool)
+    ring[e[free[e[:, 1]], 0]] = True
+    ring[e[free[e[:, 0]], 1]] = True
+    ring &= ~free
+    bottom, top = ring & apical, ring & ~apical
+    rb, zb, rt, zt = (fourier_fit(th[m], y[m]) for m, y in ((bottom, r), (bottom, X[:, 2]), (top, r), (top, X[:, 2])))
+    height = zt(th) - zb(th)
+    if np.any(height <= 0):
+        raise PipelineError(f"Connect: in '{obj.name}' the upper fixed rim of the Übergang does not lie above the lower one "
+                            f"at every angle. {tip}")
+    loft = rb(th) + (X[:, 2] - zb(th)) / height * (rt(th) - rb(th))
+    C, mass = cotan_laplacian(X, t)
+    rows = np.flatnonzero(~(valves | (~free & (cKDTree(X[valves]).query(X)[0] < HINGE_ZONE)))) # Hinge: no bending energy there.
+    Cr = C[rows]
+    ell = (V - T) / 2 # Tension length: the bend sits within ell above the cut.
+    Q = (Cr.T @ sp.diags(1 / mass[rows]) @ Cr + C / ell ** 2).tocsr()
+    f, b = np.flatnonzero(free), np.flatnonzero(~free)
+    w = r - loft
+    try:
+        w[f] = spla.splu(Q[f][:, f].tocsc()).solve(-(Q[f][:, b] @ w[b]))
+    except RuntimeError as err:
+        raise PipelineError(f"Connect: the smoothing of the Übergang of '{obj.name}' cannot be solved ({err}). {tip}") from err
+    if not np.isfinite(w[f]).all():
+        raise PipelineError(f"Connect: the smoothing of the Übergang of '{obj.name}' gives no finite positions. {tip}")
+    r_new = loft + w
+    if np.any(r_new[f] <= 0):
+        raise PipelineError(f"Connect: the smoothing of the Übergang would push {int((r_new[f] <= 0).sum())} nodes of "
+                            f"'{obj.name}' across the long axis. {tip}")
+    X[f, 0] = c[0] + r_new[f] * np.cos(th[f])
+    X[f, 1] = c[1] + r_new[f] * np.sin(th[f])
+    X = tangential_relax(X, t, ((free | (apical & (X[:, 2] > T - RELAX_DEPTH))) & ~valves).astype(float), RELAX_STEPS)
+    vertex_indices, neighbour_indices, valence = build_vertex_neighbourhood(bm)
+    X = taubin_smooth_vertices(X, vertex_indices, neighbour_indices, valence, (~valves).astype(float), 0.5, scene.final_sm_iter)
+    local_new = (X - Mw[:3, 3]) @ np.linalg.inv(Mw[:3, :3]).T
+    local_new[valves] = local[valves] # Valve nodes stay bit-identical.
+    for v in bm.verts: v.co = local_new[v.index]
+    bm.to_mesh(obj.data)
+    bm.free()
+
+def triangle_edges(t):
+    """Return every edge of the triangles t once, as sorted vertex pairs"""
+    e = np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    return np.unique(np.sort(e, 1), axis=0)
+
+def cotan_laplacian(X, t):
+    """Return the cotangent Laplacian and the lumped vertex areas of the triangle mesh X, t"""
+    n = len(X)
+    I, J, W = [], [], []
+    for k in range(3):
+        i, j, o = t[:, k], t[:, (k + 1) % 3], t[:, (k + 2) % 3]
+        a, b = X[i] - X[o], X[j] - X[o]
+        cot = (a * b).sum(1) / np.maximum(np.linalg.norm(np.cross(a, b), axis=1), 1e-12)
+        I += [i, j]
+        J += [j, i]
+        W += [0.5 * cot, 0.5 * cot]
+    Wm = sp.coo_matrix((np.concatenate(W), (np.concatenate(I), np.concatenate(J))), shape=(n, n)).tocsr()
+    area = np.linalg.norm(np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]]), axis=1) / 2
+    mass = sum(np.bincount(t[:, k], area / 3, minlength=n) for k in range(3))
+    return (sp.diags(np.asarray(Wm.sum(1)).ravel()) - Wm).tocsr(), mass
+
+def fourier_fit(th, y):
+    """Return the least-squares Fourier series of degree FOURIER_DEGREE through y(th): a smooth periodic function of the angle"""
+    basis = lambda a: np.column_stack([np.ones_like(a)] + [f(k * a) for k in range(1, FOURIER_DEGREE + 1) for f in (np.cos, np.sin)])
+    coef = np.linalg.lstsq(basis(th), y, rcond=None)[0]
+    return lambda a: basis(a) @ coef
+
+def tangential_relax(X, t, w, repeat):
+    """Move every node with weight w towards the mean of its neighbours, but only along the surface"""
+    e = triangle_edges(t)
+    vi, ni = np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]]
+    inv = (1 / np.maximum(np.bincount(vi, minlength=len(X)), 1))[:, None]
+    for _ in range(repeat):
+        fn = np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]])
+        vn = np.column_stack([sum(np.bincount(t[:, k], fn[:, j], minlength=len(X)) for k in range(3)) for j in range(3)])
+        vn /= np.maximum(np.linalg.norm(vn, axis=1), 1e-12)[:, None]
+        dx = np.column_stack([np.bincount(vi, X[ni, k], minlength=len(X)) for k in range(3)]) * inv - X
+        X = X + (0.5 * w)[:, None] * (dx - (dx * vn).sum(1)[:, None] * vn)
+    return X
 
 class MESH_OT_Ventricle_Sort(bpy.types.Operator): 
     """Sort ventricles by volume starting with ESV"""
@@ -1851,8 +2244,10 @@ class MESH_OT_Quick_Recon(bpy.types.Operator):
         # guard below still needs to compare all frames against each other.
         ventricle_names = [obj.name for obj in find_ventricle_objects(context.selected_objects)]
         remove_multiple_basal_region(context) # Remove old basal region.
-        if not mesh_create_basal(context): return{'CANCELLED'}# Operations to create basal region of the ventricle containing valve orifices.
-        if not mesh_connect_apical_and_basal(context): return {'CANCELLED'} # Connect apical regions with corresponding bassal regions.
+        try:
+            if not mesh_create_basal(context): return{'CANCELLED'}# Operations to create basal region of the ventricle containing valve orifices.
+            if not mesh_connect_apical_and_basal(context): return {'CANCELLED'} # Connect apical regions with corresponding bassal regions.
+        except PipelineError as err: return report_error(self, err)
         add_vessels_and_valves(context) # Add surrounding objects including aorta, atrium and valves.
         ventricles = [bpy.data.objects[name] for name in ventricle_names if name in bpy.data.objects]
         error = check_pipeline_triangulated(context, ventricles)
@@ -1975,11 +2370,22 @@ def check_node_connectivity(context):
             if len(get_neighbour_vertices(v)) <= 2: 
                 cons_print(f"Found a vertex with only 2 neighbour vertices in object {obj.name} with vertex index {v.index} at position {obj.matrix_world @ v.co}")
                 v.select = True
+                bm.select_flush_mode()
+                me.update()
+                bpy.ops.object.mode_set(mode='OBJECT')
                 return False
+        # Every edge must lie on exactly two faces: the surface is closed.
+        bad_edges = [e for e in bm.edges if len(e.link_faces) != 2]
+        open_edges = sum(len(e.link_faces) < 2 for e in bad_edges) # Counted here: the edges are gone in object mode.
+        for e in bad_edges: e.select = True
         # Return to object mode and update the mesh to the object.
         bm.select_flush_mode()   
         me.update()
         bpy.ops.object.mode_set(mode='OBJECT') 
+        if bad_edges:
+            cons_print(f"Node-connectivity check failed: object {obj.name} is not closed: {open_edges} open edges and "
+                       f"{len(bad_edges) - open_edges} edges on more than two faces. They are selected.")
+            return False
     # Initialize the list of vertices, edges and faces each with their respective connecting vertices.
         if i == 0:
             for v in obj.data.vertices: vertices.append(v.index)
@@ -2306,23 +2712,17 @@ class PANEL_Setup_Variables(bpy.types.Panel):
         row = layout.row()
         row.prop(context.scene, 'poisson_depth', text="Depth of poisson reconstruction algorithm") 
         row = layout.row()
-        row.label(text= "Connection initialization variables") 
-        row = layout.row()
-        layout.prop(context.scene, "connection_twist", text="Twist during connecting algorithm")
-        row = layout.row()
-        layout.prop(context.scene, "inset_faces_refinement_steps", text="Refinement steps for insetting faces")
-        row = layout.row()
-        row.label(text= "Connection smoothing variales") 
-        row = layout.row()
-        layout.prop(context.scene, "max_con_sm_iter", text="Maximum smoothing iterations")
-        row = layout.row()
-        layout.prop(context.scene, "min_con_sm_iter", text="Minimum smoothing iterations")
-        row = layout.row()
-        layout.prop(context.scene, "sm_reps", text="Smoothing repetitions")
-        row = layout.row()
-        layout.prop(context.scene, "con_fade_percentage", text="Smoothing fade-out share of apical height")
-        row = layout.row()
-        layout.prop(context.scene, "final_sm_iter", text="Volume preserving smoothing iterations")
+        row.prop(context.scene, "final_sm_iter", text="Volume preserving smoothing iterations")
+        col = layout.column()
+        col.enabled = context.scene.approach == 5 # Approaches 3 and 4 build the Übergang without these.
+        col.label(text= "Connection initialization variables (approach 5 only)")
+        col.prop(context.scene, "connection_twist", text="Twist during connecting algorithm")
+        col.prop(context.scene, "inset_faces_refinement_steps", text="Refinement steps for insetting faces")
+        col.label(text= "Connection smoothing variables (approach 5 only)")
+        col.prop(context.scene, "max_con_sm_iter", text="Maximum smoothing iterations")
+        col.prop(context.scene, "min_con_sm_iter", text="Minimum smoothing iterations")
+        col.prop(context.scene, "sm_reps", text="Smoothing repetitions")
+        col.prop(context.scene, "con_fade_percentage", text="Smoothing fade-out share of apical height")
 
 class PANEL_Pipeline(bpy.types.Panel):
     bl_label = "Geometric ventricle reconstruction pipeline"

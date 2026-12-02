@@ -98,6 +98,8 @@ The landmarks (basal, apex, septum) come from the rotation log in the `Import fo
 After loading, the window *Settings loaded* shows the case, the file, the kind of log, its date, what was kept and what is left to do. The console lists every changed value as `old -> new`. `OK` closes the window and leaves the steps for later. A broken or foreign file changes nothing, and `Ctrl+Z` undoes the whole load.
 
 Logs written before the valve size fix (schema 1) hold out-of-date valve sizes, so their sizes are not loaded. Run `Calculate valve sizes` again; the window offers it as a button.
+
+Logs of approach 3 or 4 written before schema 4 get a note: Connect builds the transition between the apical part and the basal region differently since then, so a new reconstruction differs from the export of that log. All settings are still loaded.
 ## Import ventricle geometries 
 ![Image of the import folder](/readme_images/Import.png)\
 In the File Panel select an import folder either by manually input or by clicking the folder icon on the right side to browse through the file explorer. 
@@ -143,6 +145,7 @@ F1 and F5 includes a clickable button for sorting the volumes and selecting the 
     4.1. Open panel 'Algorithm setup variables'\
     ![Image of the Algorithm setup variables panel](/readme_images/Algorithm_setup.png)\
     4.2. Change variables for the algorithm. Threshold needs to be adjusted depending on geometry. The other settings are advanced and should not be changed lightly.\
+    The six connection variables marked 'approach 5 only' are greyed out in approaches 3 and 4, whose connection does not use them.\
     \
     Description variables:
     - Threshold for basal region removal: Cartesian z-coordinate. All vertices above this threshold are deleted during the basal region removal
@@ -151,13 +154,13 @@ F1 and F5 includes a clickable button for sorting the volumes and selecting the 
     - Time diastole: Diastole duration
     - Frames after interpolation: When using approach A5 the ventricle objects are interpolated to this amount of timeframes
     - Depth of poisson surface reconstruction algorithm: Maximum tree depth for Poisson surface reconstruction (https://hhoppe.com/poissonrecon.pdf)
-    - Twist during connection algorithm: Value for 'twist'-variable used in the bridge function of the looptools addon used to connect the apical and the basal region. (Usally the default value 0 fits best)
-    - Refinement steps for insetting faces: Amount of iterations of insetting faces during the connection algorithm
-    - Maximum smoothing iterations: Used in smoothing the connection of basal and apical region. Highest (initial) smoothing value
-    - Minimum smoothing iterations: Used in smoothing the connection of basal and apical region. Smallest smoothing value
-    - Smoothing repetitions: Used in smoothing the connection of basal and apical region. Amount of smoothing repetitions, each fading out over a wider band
-    - Smoothing fade-out share of apical height: The connection smoothing acts at full strength on everything above the removal threshold and fades out below it, following a cosine. The fade-out height is this share of the distance from the threshold down to the apex, so it scales with the size of the ventricle. Larger values give a softer transition but smooth more of the apical measurement data (default 20 %)
-    - Volume preserving smoothing iterations: Taubin smoothing of the whole ventricle except the valve discs, applied after the connection has been smoothed. It removes segmentation noise from the apical region, which the connection smoothing never reaches, without shrinking the volume. Set to 0 to disable it (default 10)
+    - Twist during connection algorithm (approach 5 only): Value for 'twist'-variable used in the bridge function of the looptools addon used to connect the apical and the basal region. (Usally the default value 0 fits best)
+    - Refinement steps for insetting faces (approach 5 only): Amount of iterations of insetting faces during the connection algorithm
+    - Maximum smoothing iterations (approach 5 only): Used in smoothing the connection of basal and apical region. Highest (initial) smoothing value
+    - Minimum smoothing iterations (approach 5 only): Used in smoothing the connection of basal and apical region. Smallest smoothing value
+    - Smoothing repetitions (approach 5 only): Used in smoothing the connection of basal and apical region. Amount of smoothing repetitions, each fading out over a wider band
+    - Smoothing fade-out share of apical height (approach 5 only): The connection smoothing acts at full strength on everything above the removal threshold and fades out below it, following a cosine. The fade-out height is this share of the distance from the threshold down to the apex, so it scales with the size of the ventricle. Larger values give a softer transition but smooth more of the apical measurement data (default 20 %)
+    - Volume preserving smoothing iterations: Taubin smoothing of the whole ventricle except the valve discs, applied after the connection has been smoothed, in all approaches. It removes segmentation noise from the apical region, which the connection smoothing never reaches, without shrinking the volume. Set to 0 to disable it (default 10)
 5. Select approach\
     5.1. In panel 'Geometric ventricle reconstrucion pipeline press button 'Select approach'\
     ![Image of the setup pipeline](/readme_images/Pipeline_button_five.png)\
@@ -177,13 +180,23 @@ Every step triangulates the geometry it creates, so all reconstructed objects (v
 2. Create basal region\
     2.1. Press button 'Create basal region' in the panel 'Geometric ventricle reconstruction pipeline'\
     \
-    This creates a reference basal region used the selected object. For that first the valve indices and a support structure are added to a copy of the reference ventricle. Then the Poisson surface reconstruction is applied to the vertices to create a surface object from all vertices. After that the object is remeshed and the apical region is removed while smoothing the lower edge loop of the resulting basal region. If multiple objects are selected, then a basal region will be created for each of the selected object, however, these basal regions will most likely not share the same topology. The button "Mesh Transformation" is required to remesh the objects to share the same topology.
+    This creates a reference basal region used the selected object. For that first the valve indices and a support structure are added to a copy of the reference ventricle. Then the Poisson surface reconstruction is applied to the vertices to create a surface object from all vertices. After that the object is remeshed and the apical region is removed while smoothing the lower edge loop of the resulting basal region. If multiple objects are selected, then a basal region will be created for each of the selected object, however, these basal regions will most likely not share the same topology. The button "Mesh Transformation" is required to remesh the objects to share the same topology.\
+    \
+    In approaches 3 and 4 a small hole between the aortic and the mitral valve is closed, so that only the lower edge loop stays open, and the lower edge loop is thinned to the typical edge length of the basal region. If an open edge is left that does not lie between the valves and their orifices, the step stops with a message giving the number of open edges and their height: check the position and size of the valves, press 'Quick reset' and try again.
 3. Connect basal and apical parts\
     3.1. Press button 'Connect basal and apical regions' in the panel 'Geometric ventricle reconstruction pipeline'\
     \
-    This creates a copy of the reference basal region for all apical region ventricle objects and connects them with the looptools_bridge function from the Blender addon Looptools. Since this connection creates long quadrangular faces, the faces need to be split using an integrated insetting algorithm leading to faces where the deviation of edge lengths are reduced. After that the faces are triangulated and iteratively smoothed. These processes are done for the reference ventricle object first and then copied to the other ventricles to remain node-connectivity.\
+    **Approaches 3 and 4:** Every frame keeps its upper apical edge loop as it is. A band of triangles fills the gap between this loop and the lower edge loop of the basal region; no Looptools bridge is used. The band is planned once on the reference ventricle: rows and loops with about the edge length of the basal region, matched by the angle around the long axis of the ventricle. Every new node is a fixed mix of nodes of both edge loops, so all frames get the same nodes and triangles.\
     \
-    The smoothing works on weights rather than on a node selection. Every node above the removal threshold is smoothed at full strength, below it the strength fades out with a cosine (see 'Smoothing fade-out share of apical height'). A hard selection border would leave a heavily smoothed node next to an untouched one and visibly kink the surface. The nodes of the mitral and aortic valve discs are pinned and never move. Finally the whole ventricle, again except the valve discs, is relaxed with a volume preserving Taubin pass.
+    Then only the distance of the nodes from the long axis changes, so that the wall bends as little as possible from the cut upwards; the angle and the height of every node stay. The valve discs are pinned. The area between the valves (in the top view the hull around all valve nodes) stays as the basal region built it, and the wall outside it is free. Finally the whole ventricle except the valve discs is relaxed with the volume preserving Taubin pass.\
+    \
+    Before any frame is changed, Connect checks that both edge loops go once around the long axis without turning back and that the basal one lies above the apical one at every angle. Otherwise it stops with a message and the scene stays as it was. During the smoothing it stops with a message if a frame cannot be smoothed, for example if a node would be pushed across the long axis; the frames before are then connected already, so press 'Quick reset' first. In both cases try another 'Threshold for basal region removal' or other valve positions.\
+    \
+    **Approach 5:** This creates a copy of the reference basal region for all apical region ventricle objects and connects them with the looptools_bridge function from the Blender addon Looptools. Since this connection creates long quadrangular faces, the faces need to be split using an integrated insetting algorithm leading to faces where the deviation of edge lengths are reduced. After that the faces are triangulated and iteratively smoothed. These processes are done for the reference ventricle object first and then copied to the other ventricles to remain node-connectivity.\
+    \
+    The smoothing works on weights rather than on a node selection. Every node above the removal threshold is smoothed at full strength, below it the strength fades out with a cosine (see 'Smoothing fade-out share of apical height'). A hard selection border would leave a heavily smoothed node next to an untouched one and visibly kink the surface. The nodes of the mitral and aortic valve discs are pinned and never move. Finally the whole ventricle, again except the valve discs, is relaxed with a volume preserving Taubin pass.\
+    \
+    In all approaches Connect ends with the node-connectivity check over all frames (see *Node-connectivity check* below) and stops with a message if it fails.
 4. Add atrium, aorta and valves\
     4.1. Press button 'Add atrium, aorta and valves' in the panel 'Geometric ventricle reconstruction pipeline'\
     \
@@ -225,6 +238,7 @@ Check the node-connectivity of all selected objects. This includes:
 - a check if there are any nodes with only two neighbouring vertices (this would lead to bad triangle face generation when exporting from blender)
 - a check if the amount of vertices, edges and faces match
 - a check if the edges and faces of all objects are created with the same vertices
+- a check that every edge lies on exactly two faces, so the surface is closed (open edges and edges on more than two faces are selected)
 ### Color minimal distance to raw object
 During the usage of the pipeline the longitudinal shift is saved as a variable bound to the respective object (ventricle 0 ... X). The user has to re-import the raw data and rename it to 'ref_obj'. While the reconstructed object is selected pressing the button 'Color minimal distance to raw object' will compute the minimal distance from each face-center of the reconstructed ventricle to any face-center of the reference object resulting in a 3d-representation of the Hausdorff distance (https://cgm.cs.mcgill.ca/~godfried/teaching/cg-projects/98/normand/main.html). The faces of the object are then colored with the distances which are normalized with the maximum value resulting in a scale from 0 to 1 (blue→white→red). To view the colors select 'Material Preview' in Blender (top right in 3D Viewport). This process give a qualitative visual representation of the quality of the reconstruction pipeline.
 

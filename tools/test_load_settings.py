@@ -26,6 +26,7 @@ sys.path.insert(0, str(REPO / "addons"))
 import load_settings as ls  # noqa: E402
 
 EXAMPLE_LOG = REPO / "dataset/example/Session_Logs/session_2026-10-06_13-45-54.json"
+CONNECT_NOTE = "Connect builds the Übergang"  # the note for logs of approach 3 or 4 before schema 4
 FAILURES: list = []
 
 # Scene of another case, with the addon defaults: what the scene holds before loading.
@@ -80,6 +81,8 @@ def test_example_log() -> None:
     check(not {"mitral_width", "mitral_depth", "aortic_diameter"} & set(v), "schema 1: no valve sizes")
     check(any("schema 1" in n for n in plan.notes) and ls.TODO_VALVE_SIZES in plan.todo,
           "schema 1 note and 'To do: Calculate valve sizes'")
+    check(len(plan.notes) == 2 and any(CONNECT_NOTE in n for n in plan.notes),
+          f"schema 1 and approach 4: also the note that Connect builds the Übergang differently ({plan.notes})")
     check(not NEVER & set(v), "nothing from internal, position, rotation and live_*")
     check(v.get("ventricle_import_dir") == "//" + os.path.join("dataset", "example", "STL", "")
           and v.get("ventricle_export_dir") == "//" + os.path.join("dataset", "example", "export", "")
@@ -209,13 +212,14 @@ def mock_scene(case):
 
 
 def test_round_trip(tmp) -> None:
-    print("-- T4.3 round trip: the real writer (schema 3) -> plan_load")
+    print("-- T4.3 round trip: the real writer (schema 4) -> plan_load")
     case = make_case(tmp, "Case_round_trip", LANDMARKS)
     scene = mock_scene(case)
+    scene.approach = 4  # schema 4 and approach 4: no note on the Übergang
     log = real_session_log().write_full_settings(scene, str(case / "export"), trigger="export", addon_version="2.2")
     data = json.loads(Path(log).read_text(encoding="utf-8"))
-    check(data["meta"]["schema_version"] == 3 and data["valves"].get("area_check_tolerance_percent") == 3.5,
-          "the export log has schema 3 and the valve area check tolerance")
+    check(data["meta"]["schema_version"] == 4 and data["valves"].get("area_check_tolerance_percent") == 3.5,
+          "the export log has schema 4 and the valve area check tolerance")
     expected = {p: getattr(scene, p) for p in CASE_SETTINGS} | dict(zip(("pos_top", "pos_bot", "pos_septum"), LANDMARKS))
     current = expected | {"valve_R_target": 1.3}
     plan = ls.plan_load(log, current, identity)
@@ -233,7 +237,25 @@ def test_round_trip(tmp) -> None:
           "the model parameters R_target and the tolerance are never planned")
     check(not plan.notes and ls.TODO_VALVE_SIZES not in plan.todo and "Export log" in " ".join(plan.header)
           and plan.valve_sizes_out_of_date is False,
-          "schema 3: no schema 1 note, no 'Calculate valve sizes', valve sizes up to date, kind 'Export log'")
+          "schema 4: no note (schema 1, Übergang), no 'Calculate valve sizes', valve sizes up to date, kind 'Export log'")
+
+
+def test_old_uebergang(tmp) -> None:
+    print("-- T4.18 a schema 3 log: Connect builds the Übergang of approaches 3 and 4 differently since schema 4")
+    for approach, noted in ((4, True), (5, False)):
+        case = make_case(tmp, f"Case_schema3_A{approach}", LANDMARKS)
+        scene = mock_scene(case)
+        scene.approach = approach
+        log = real_session_log().write_full_settings(scene, str(case / "export"), trigger="export")
+        data = json.loads(Path(log).read_text(encoding="utf-8"))
+        data["meta"]["schema_version"] = 3
+        plan = after_question(write_log(Path(log), data), CURRENT, identity, ls.SWITCH)
+        has_note = any(CONNECT_NOTE in n for n in plan.notes)
+        check(has_note is noted and len(plan.notes) == int(noted),
+              f"approach {approach}: {'the' if noted else 'no'} note on the Übergang ({plan.notes})")
+        wrong = [p for p in CASE_SETTINGS - {"pos_top", "pos_bot", "pos_septum"}
+                 if not same_value(plan.values.get(p), getattr(scene, p))]
+        check(not wrong, f"approach {approach}: all case settings are planned, the six of Connect too (wrong: {wrong})")
 
 
 def test_rotation_log(tmp) -> None:
@@ -291,7 +313,7 @@ def test_broken_files(tmp) -> None:
         ("no JSON", "not json {", "not JSON"),
         ("JSON without meta", json.dumps({"files": {}}), "meta"),
         ("JSON list", "[1, 2]", "meta"),
-        ("schema 4", json.dumps(example_with(meta={"schema_version": 4, "trigger": "export"})), "schema version 4"),
+        ("schema 5", json.dumps(example_with(meta={"schema_version": 5, "trigger": "export"})), "schema version 5"),
         ("unknown kind of log", json.dumps(example_with(meta={"schema_version": 2, "trigger": "manual"})), "manual"),
         ("text instead of a number", json.dumps(poisson_text), "setup_variables.poisson_depth"),
         ("a rotation log without the septum", json.dumps(rotation_without_septum), "selected_points.septum"),
@@ -668,6 +690,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         test_example_in_case(tmp)
         test_round_trip(tmp)
+        test_old_uebergang(tmp)
         test_rotation_log(tmp)
         test_missing_value(tmp)
         test_broken_files(tmp)
