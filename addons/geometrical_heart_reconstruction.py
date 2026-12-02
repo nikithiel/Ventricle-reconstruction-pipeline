@@ -64,6 +64,7 @@ def _cons_rule(title):
 
 def cons_print(data):
     """Print to console for button presses. Used for error messages, information outputs and warnings"""
+    print(data) # The System Console, also when no Python Console area is open.
     for window in bpy.context.window_manager.windows:
         screen = window.screen
         for area in screen.areas:
@@ -205,8 +206,6 @@ class MESH_OT_ventricle_rotate(bpy.types.Operator):
     bl_idname = 'heart.ventricle_rotate'
     bl_label = 'Rotate Ventricle using the node-coordinates of the basal, apical and septum node.' 
     def execute(self, context):
-        rotation = rotate_ventricle(context)
-        if not rotation: return{'CANCELLED'}
         scene = context.scene
         view_layer = context.view_layer
 
@@ -247,6 +246,10 @@ class MESH_OT_ventricle_rotate(bpy.types.Operator):
         if not check_node_connectivity(context):
             restore_selection()
             return {'CANCELLED'}
+        # Rotate only now: the check does not depend on the rotation, and a failed check leaves the scene unrotated.
+        restore_selection() # rotate_ventricle moves every selected object, as before.
+        rotation = rotate_ventricle(context)
+        if not rotation: return{'CANCELLED'}
 
         # ------------------------------------------------------------------
         # 3) Determine export directories:
@@ -1379,6 +1382,9 @@ def mesh_connect_apical_and_basal(context):
     """Connect apical and basal region of ventricle"""
     cons_print("Connecting apical and basal regions...")
     selected_objects = context.selected_objects
+    if not selected_objects:
+        cons_print("No elements selected.")
+        return False
     # Initialize names for basal regions.
     if context.scene.approach == 5: names = ["basal_0", "basal_1", "basal_2", "basal_3", "basal_4"]
     else: names = ["basal_0"]
@@ -1477,18 +1483,15 @@ def build_band(obj, n_apical):
     """
     bm = transfer_data_to_mesh(obj)
     co = np.array([v.co[:] for v in bm.verts])
-    S = ccw_loop(boundary_loop(bm, vertex_group_mask(obj, bm, ("upper_apical_edge_loop",))), co)
-    U = ccw_loop(boundary_loop(bm, vertex_group_mask(obj, bm, ("lower_basal_edge_loop",))), co)
+    S = boundary_loop(bm, vertex_group_mask(obj, bm, ("upper_apical_edge_loop",)))
+    U = boundary_loop(bm, vertex_group_mask(obj, bm, ("lower_basal_edge_loop",)))
     excluded = vertex_group_mask(obj, bm, ("AV", "MV", "lower_basal_edge_loop"))
     excluded[:n_apical] = True # h comes from the basal region only.
     h = median_edge_length(co, mesh_edges(bm), excluded)
     bm.free()
     c = co[S, :2].mean(0)
     dense = np.linspace(-np.pi, np.pi, 2049)[:-1]
-    def at(loop, th):
-        a, b, w = rim_blend(co[loop], c, th)
-        return (1 - w)[:, None] * co[loop[a]] + w[:, None] * co[loop[b]]
-    Sd, Ud = at(S, dense), at(U, dense)
+    Sd, Ud = rim_at(co[S], c, dense), rim_at(co[U], c, dense)
     H = np.median(np.linalg.norm(Ud - Sd, axis=1))
     k = max(1, round(H / (h * np.sqrt(3) / 2)))
     n0 = len(co)
@@ -1756,7 +1759,7 @@ def boundary_loop(bm, mask):
         if mask[a] and mask[b] and e.is_boundary:
             neighbours.setdefault(a, []).append(b)
             neighbours.setdefault(b, []).append(a)
-    if len(neighbours) != mask.sum() or any(len(n) != 2 for n in neighbours.values()): return None
+    if not neighbours or len(neighbours) != mask.sum() or any(len(n) != 2 for n in neighbours.values()): return None
     loop, previous = [next(iter(neighbours))], None
     while True:
         a, b = neighbours[loop[-1]]
@@ -1765,12 +1768,6 @@ def boundary_loop(bm, mask):
         previous = loop[-1]
         loop.append(following)
     return np.array(loop) if len(loop) == len(neighbours) else None
-
-def ccw_loop(loop, co):
-    """Return the loop counter-clockwise in the top view"""
-    P = co[loop, :2]
-    area = np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1])
-    return loop if area > 0 else loop[::-1]
 
 def loop_angles(P, c):
     """Return the angle of every point of P about the long axis through c (top view)"""

@@ -11,7 +11,7 @@ of the view is skipped and the session log is off.
 
 Hard criteria (exit code 1 if one fails), approach 4:
   topology  all frames share vertex count and triangle list; every edge on exactly two triangles; no duplicate
-            triangles; Euler characteristic 2
+            triangles; all triangles oriented alike (no directed edge twice); Euler characteristic 2
   valves    AV and MV nodes: per frame the same number and, sorted, bit-identical coordinates as today
   B1-B3     mesh quality of the worst frame near the Übergang (T cut, H Unterkante, V lowest valve node):
             B1 median edge in the Übergang / finer median apical or basal, B2 shortest edge / half of that median,
@@ -177,7 +177,7 @@ def topology(r):
     dup = len(t0) - len(np.unique(np.sort(t0, 1), axis=0))
     ngons = sum(int(r[f + "/ngons"]) for f in fr)
     _, directed = np.unique(np.vstack([t0[:, [0, 1]], t0[:, [1, 2]], t0[:, [2, 0]]]), axis=0, return_counts=True)
-    ok = same and ngons == 0 and (count == 2).all() and dup == 0 and n0 - len(e) + len(t0) == 2
+    ok = same and ngons == 0 and (count == 2).all() and dup == 0 and (directed == 1).all() and n0 - len(e) + len(t0) == 2
     return ok, (f"V {n0} same {same} open/multi edges {int((count != 2).sum())} dup {dup} ngons {ngons} "
                 f"Euler {n0 - len(e) + len(t0)} flipped edges {int((directed > 1).sum())}")
 

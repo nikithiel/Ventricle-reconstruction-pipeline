@@ -124,7 +124,7 @@ F1 and F5 includes a clickable button for sorting the volumes and selecting the 
     2.6. Select a single node at the ventricle septal ventricle wall and press button 'Select node at septum' or manually change location of the septal ventricle node (before transformation) using the editboxes above the button\
     2.7. Leave Edit mode\
     2.8. Unhide all ventricles and reselect them\
-    2.9. Press button 'Translate and rotate'. This will rotate the ventricle and saves the result on a temporary save file named 'rotate' within the same directory as the import directory.\
+    2.9. Press button 'Translate and rotate'. This will rotate the ventricle and saves the result on a temporary save file named 'rotate' within the same directory as the import directory. Before it rotates, it runs the node-connectivity check on the selected ventricles (see *Node-connectivity check*); if that fails, for example on an open raw mesh, nothing is rotated.\
     \
     Three points are selected on a ventricle to translate and rotate the ventricles. These transformations of the local ventricle coordinate system to a global coordinate system streamline the handling of the ventricle objects in future steps.
 3. Setup valves\
