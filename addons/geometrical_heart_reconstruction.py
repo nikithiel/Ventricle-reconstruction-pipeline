@@ -894,7 +894,7 @@ def connect_valve_orifice(context, valve_mode, valve_index):
     obj = bpy.context.active_object
     build_valve_surface(context, obj, valve_mode = valve_mode, ratio = 1, valve_index = valve_index) # Create interface valve nodes.
     bpy.ops.object.mode_set(mode='EDIT') # Change selection mode in edit mode for brige loop operator.
-    bpy.ops.mesh.bridge_edge_loops()
+    bpy.ops.mesh.bridge_edge_loops(type="CLOSED")
     bpy.ops.mesh.quads_convert_to_tris(quad_method='BEAUTY', ngon_method='BEAUTY') # Bridging leaves quads. Only the bridge ring is selected, so the valve disc stays untouched.
     bpy.ops.object.mode_set(mode='OBJECT')
     bpy.context.tool_settings.mesh_select_mode = (True, False, False)
@@ -1232,8 +1232,28 @@ def connect_valve_orifice_reference(context, valve_mode, valve_index):
     build_valve_surface(context, obj, valve_mode = valve_mode, ratio = 1, valve_index = valve_index) # Create valve interface nodes.
     bpy.ops.object.mode_set(mode='EDIT') # Change selection mode in edit mode for brige loop operator.
     selected_edges_before_indices, selected_edges_before_verts = get_selected_edges(obj)
-    bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=0)
+    
     bpy.ops.mesh.quads_convert_to_tris(quad_method='BEAUTY', ngon_method='BEAUTY')
+    
+    # Get active object in Edit Mode
+    ob = bpy.context.edit_object
+    me = ob.data
+    bm = bmesh.from_edit_mesh(me)
+
+    # Select boundary vertices
+    for e in bm.edges:
+        if e.is_boundary:
+            for v in e.verts:
+                v.select = True
+                
+    bpy.ops.object.vertex_group_set_active(group=str("lower_basal_edge_loop"))
+    bpy.ops.object.vertex_group_deselect()
+                
+    bmesh.update_edit_mesh(me)
+
+    #bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=0)
+    bpy.ops.mesh.bridge_edge_loops(type='CLOSED')
+    
     selected_edges_after_indices, selected_edges_after_verts = get_selected_edges(obj)
     # Change to object mode 
     bpy.ops.object.mode_set(mode='OBJECT')
@@ -1643,7 +1663,8 @@ def bridge_edges_reference(context, reference):
     selected_edges_before_indices, selected_edges_before_verts = get_selected_edges(reference) # Collect edge indices before operation.
     # Connect apical and basal region.
     bpy.context.tool_settings.mesh_select_mode = (False, True, False) # Activate edge mode in edit mode.
-    bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=context.scene.connection_twist) # Command used to connect two edge loops.
+    #bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=context.scene.connection_twist) # Command used to connect two edge loops.
+    bpy.ops.mesh.bridge_edge_loops(type="CLOSED")
     bpy.context.tool_settings.mesh_select_mode = (True, False, False) # Return to vertex mode in edit mode.
     selected_edges_after_indices, selected_edges_after_verts = get_selected_edges(reference) # Save edge indices after operation.
     # Compare edges before and after operation and only keep the deviating edges and save their vertex indices in a list.
@@ -3818,30 +3839,11 @@ class MESH_OT_object_transform(bpy.types.Operator):
         scene = context.scene
         view_layer = context.view_layer
 
-        # --- Remember original selection & active object, also which meshes were selected ---
+        # Experimental for testing edge bridge
         selected_objects = context.selected_objects
         
-        if len(selected_objects) == 0 or not selected_objects:
-            cons_print(f"No objects selected")
-            return False
-
-        max = 0
-        for a in selected_objects:
-            if len(bmesh.from_edit_mesh(a.data).verts) > max:
-                source = a
-                max = len(bmesh.from_edit_mesh(a.data).verts)
-        
-        cons_print(f"Object used as reference {source.name}")
-        
-        bpy.ops.object.mode_set(mode='OBJECT') 
-        
-        for obj in selected_objects:
-            if obj != source:
-                cons_print(f"current object target {obj.name}")
-                copied_source = copy_object(source.name, obj.name + "_transformed")
-                BvH_transform(copied_source,obj)
-                copied_source.data.update()
-        cons_print(f"Operation completed")    
+        #bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=0)
+        bpy.ops.mesh.bridge_edge_loops(type='CLOSED')
         return{"FINISHED"}
 
 def BvH_transform(source,target):

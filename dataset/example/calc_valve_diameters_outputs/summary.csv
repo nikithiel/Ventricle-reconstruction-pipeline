@@ -1,2 +1,2 @@
-r_MV_minor,r_MV_major,r_AV,path,bpm_mv,bpm_av,A_MV,d_MV_minor,d_MV_major,A_AV,d_AV
-0.0035068764318318467,0.004558939361381401,0.003618340336942832,C:\Users\genoj_pqt3a92\Desktop\Ventricle-reconstruction-pipeline\dataset\raw,70.0,70.0,5.022664294927923e-05,0.007013752863663693,0.009117878722762802,-4.1130946169821705e-05,0.007236680673885664
+path,bpm_mv [1/min],bpm_av [1/min],approach,A_MV [m^2],A_AV [m^2],R_target [-],width_MV [m],depth_MV [m],d_AV [m]
+C:\Users\genoj_pqt3a92\Desktop\Ventricle-reconstruction-pipeline\dataset\example,70.0,70.0,4,5.022664294927923e-05,4.1130946169821705e-05,1.2999999523162842,0.009281737501403787,0.007139798339889155,0.007259997839473639
