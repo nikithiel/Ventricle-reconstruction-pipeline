@@ -13,7 +13,8 @@ Enable the hook once per clone:  git config core.hooksPath .githooks
 6. no undefined names (pyflakes through uv, skipped without uv);
 7. the staged changes add no private paths (network shares except the loopback 127.0.0.1,
    Windows user folders, sandbox paths) and no references to the untracked folders .private/ and reports/.
-   Text files: added lines only. .blend files: strings that the HEAD version does not have.
+   Text files: added lines only, also no IDs of backlog items or questions (P17, Q45).
+   .blend files: strings that the HEAD version does not have.
 """
 import ast
 import re
@@ -36,8 +37,10 @@ PRIVATE = [
     ("sandbox path", r"/(?:c/Users|home/agent|tmp/claude-)"),
     ("untracked folder", r"(?<![\w/])\.private/|(?<![\w.-])reports/"),
 ]
-PRIVATE_TEXT = [(name, re.compile(rx)) for name, rx in PRIVATE]
 PRIVATE_BYTES = [(name, re.compile(rx.encode())) for name, rx in PRIVATE]
+# Backlog items and questions (P17, Q45) are explained only in .private; text files only, P0 stays a valid name.
+PRIVATE.append(("backlog/question ID", r"\b[PQ][1-9]\d{0,2}\b"))
+PRIVATE_TEXT = [(name, re.compile(rx)) for name, rx in PRIVATE]
 SCAN_SKIP = {"tools/check.py", ".gitignore"}  # they name the patterns on purpose
 
 
