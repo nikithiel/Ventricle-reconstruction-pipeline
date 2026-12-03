@@ -99,7 +99,7 @@ After loading, the window *Settings loaded* shows the case, the file, the kind o
 
 Logs written before the valve size fix (schema 1) hold out-of-date valve sizes, so their sizes are not loaded. Run `Calculate valve sizes` again; the window offers it as a button.
 
-Logs of approach 3 or 4 written before schema 4 get a note: Connect builds the transition between the apical part and the basal region differently since then, so a new reconstruction differs from the export of that log. All settings are still loaded.
+Logs of approach 3 or 4 written before schema 4 get a note: Connect builds the Übergang (the band between the apical part and the basal region) differently since then, so a new reconstruction differs from the export of that log. All settings are still loaded.
 ## Import ventricle geometries 
 ![Image of the import folder](/readme_images/Import.png)\
 In the File Panel select an import folder either by manually input or by clicking the folder icon on the right side to browse through the file explorer. 
@@ -182,11 +182,11 @@ Every step triangulates the geometry it creates, so all reconstructed objects (v
     \
     This creates a reference basal region used the selected object. For that first the valve indices and a support structure are added to a copy of the reference ventricle. Then the Poisson surface reconstruction is applied to the vertices to create a surface object from all vertices. After that the object is remeshed and the apical region is removed while smoothing the lower edge loop of the resulting basal region. If multiple objects are selected, then a basal region will be created for each of the selected object, however, these basal regions will most likely not share the same topology. The button "Mesh Transformation" is required to remesh the objects to share the same topology.\
     \
-    In approaches 3 and 4 a small hole between the aortic and the mitral valve is closed, so that only the lower edge loop stays open, and the lower edge loop is thinned to the typical edge length of the basal region. If an open edge is left that does not lie between the valves and their orifices, the step stops with a message giving the number of open edges and their height: check the position and size of the valves, press 'Quick reset' and try again.
+    In approaches 3 and 4 a small hole between the aortic and the mitral valve is closed, so that only the lower edge loop stays open, and the lower edge loop is thinned to the typical edge length of the basal region. If an open edge is left that does not lie between the valves and their orifices, or the hole between the valves cannot be closed, the step stops with a message giving the number of open edges and their height: check the position and size of the valves, press 'Quick reset' and try again.
 3. Connect basal and apical parts\
     3.1. Press button 'Connect basal and apical regions' in the panel 'Geometric ventricle reconstruction pipeline'\
     \
-    **Approaches 3 and 4:** Every frame keeps its upper apical edge loop as it is. A band of triangles fills the gap between this loop and the lower edge loop of the basal region; no Looptools bridge is used. The band is planned once on the reference ventricle: rows and loops with about the edge length of the basal region, matched by the angle around the long axis of the ventricle. Every new node is a fixed mix of nodes of both edge loops, so all frames get the same nodes and triangles.\
+    **Approaches 3 and 4:** Every frame keeps its upper apical edge loop as it is, so it is not doubled. The lower edge loop of the basal region is the thinned one from 'Create basal region'. A band of triangles, the Übergang, fills the gap between the two loops; no Looptools bridge is used. The band is planned once on the reference ventricle: rows and loops with about the edge length of the basal region, matched by the angle around the long axis of the ventricle. Every new node is a fixed mix of nodes of both edge loops, so all frames get the same nodes and triangles.\
     \
     Then only the distance of the nodes from the long axis changes, so that the wall bends as little as possible from the cut upwards; the angle and the height of every node stay. The valve discs are pinned. The area between the valves (in the top view the hull around all valve nodes) stays as the basal region built it, and the wall outside it is free. Finally the whole ventricle except the valve discs is relaxed with the volume preserving Taubin pass.\
     \
@@ -239,6 +239,8 @@ Check the node-connectivity of all selected objects. This includes:
 - a check if the amount of vertices, edges and faces match
 - a check if the edges and faces of all objects are created with the same vertices
 - a check that every edge lies on exactly two faces, so the surface is closed (open edges and edges on more than two faces are selected)
+
+A failed check names the object and what does not fit, in the status bar and in the System Console. Connect, 'Translate and rotate' and the export then stop.
 ### Color minimal distance to raw object
 During the usage of the pipeline the longitudinal shift is saved as a variable bound to the respective object (ventricle 0 ... X). The user has to re-import the raw data and rename it to 'ref_obj'. While the reconstructed object is selected pressing the button 'Color minimal distance to raw object' will compute the minimal distance from each face-center of the reconstructed ventricle to any face-center of the reference object resulting in a 3d-representation of the Hausdorff distance (https://cgm.cs.mcgill.ca/~godfried/teaching/cg-projects/98/normand/main.html). The faces of the object are then colored with the distances which are normalized with the maximum value resulting in a scale from 0 to 1 (blue→white→red). To view the colors select 'Material Preview' in Blender (top right in 3D Viewport). This process give a qualitative visual representation of the quality of the reconstruction pipeline.
 

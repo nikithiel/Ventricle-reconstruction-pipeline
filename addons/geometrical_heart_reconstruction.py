@@ -18,6 +18,7 @@ import scipy.sparse.linalg as spla
 from scipy.spatial import Delaunay, cKDTree
 import bmesh
 import math
+from collections import namedtuple
 import mathutils 
 import open3d as o3d
 import os
@@ -74,6 +75,8 @@ def cons_print(data):
 
 class PipelineError(Exception):
     """A pipeline step cannot build a clean mesh. The message names the step, the object, what does not fit and what to try."""
+
+RETRY_TIP = "Try another 'Threshold for basal region removal' or other valve positions."
 
 def report_error(operator, err):
     """Show a PipelineError in the System Console and the status bar and cancel the operator"""
@@ -243,8 +246,10 @@ class MESH_OT_ventricle_rotate(bpy.types.Operator):
         view_layer.objects.active = ventricles[0]
 
         # This prints success message itself if everything is fine
-        if not check_node_connectivity(context):
+        error = check_node_connectivity(context)
+        if error:
             restore_selection()
+            self.report({'ERROR'}, error)
             return {'CANCELLED'}
         # Rotate only now: the check does not depend on the rotation, and a failed check leaves the scene unrotated.
         restore_selection() # rotate_ventricle moves every selected object, as before.
@@ -1262,7 +1267,7 @@ def smooth_basal_region(context, basal, voxel_size):
     select_only_inner_basal_vertices()
     bpy.ops.object.mode_set(mode='EDIT')
     # Merge close nodes and smooth them.
-    if context.scene.approach == 3 or context.scene.approach == 4: bpy.ops.mesh.remove_doubles(threshold= voxel_size * 0.8, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
+    if a34: bpy.ops.mesh.remove_doubles(threshold= voxel_size * 0.8, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
     bpy.ops.mesh.vertices_smooth(factor=0.75, repeat=10)
     # Select valve orifice edge loops for a better smoothing transition between valves and basal region.
     bpy.ops.object.vertex_group_set_active(group=str("Aortic_orifice"))
@@ -1272,7 +1277,7 @@ def smooth_basal_region(context, basal, voxel_size):
     bpy.ops.object.vertex_group_set_active(group=str("lower_basal_edge_loop"))
     bpy.ops.object.vertex_group_deselect()
     # Smooth again with orifice selected.
-    if context.scene.approach == 3 or context.scene.approach == 4: bpy.ops.mesh.remove_doubles(threshold=voxel_size * 0.9, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
+    if a34: bpy.ops.mesh.remove_doubles(threshold=voxel_size * 0.9, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
     bpy.ops.mesh.vertices_smooth(factor=0.75, repeat=20)     
     # Relax lower orifice edge loop.
     bpy.ops.mesh.select_all(action="DESELECT")
@@ -1293,7 +1298,7 @@ def smooth_basal_region(context, basal, voxel_size):
             bpy.ops.mesh.looptools_relax(input='selected', interpolation='linear', iterations='5', regular=True)
             select_only_inner_basal_vertices()
             bpy.ops.object.mode_set(mode='EDIT')
-        if context.scene.approach == 3 or context.scene.approach == 4: bpy.ops.mesh.remove_doubles(threshold= voxel_size, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
+        if a34: bpy.ops.mesh.remove_doubles(threshold= voxel_size, use_sharp_edge_from_normals=False, use_unselected=False) # Don't remove for approach 5
         bpy.ops.mesh.vertices_smooth(factor=0.5, repeat=10)
     bpy.ops.object.mode_set(mode='OBJECT') 
     basal.select_set(False)
@@ -1310,7 +1315,8 @@ def close_valve_gap(basal):
     allowed = vertex_group_mask(basal, bm, ("AV", "MV", "Aortic_orifice", "Mitral_orifice"))
     open_edges = lambda: [e for e in bm.edges if e.is_boundary and not (rim[e.verts[0].index] and rim[e.verts[1].index])]
     gap = open_edges()
-    if gap and all(allowed[v.index] for e in gap for v in e.verts):
+    between = bool(gap) and all(allowed[v.index] for e in gap for v in e.verts)
+    if between:
         new_faces = bmesh.ops.holes_fill(bm, edges=gap, sides=0)["faces"]
         bmesh.ops.triangulate(bm, faces=new_faces, quad_method='BEAUTY', ngon_method='BEAUTY') # Built once for all frames, so BEAUTY.
         gap = open_edges()
@@ -1320,9 +1326,9 @@ def close_valve_gap(basal):
     if gap:
         z = [(basal.matrix_world @ v.co)[2] for e in gap for v in e.verts]
         bm.free()
+        where = "between the valves that cannot be closed" if between else "besides the lower edge loop, and not only between the valves"
         raise PipelineError(f"Create basal region: '{basal.name}' has {len(gap)} open edges at a height of {min(z):.1f} to "
-                            f"{max(z):.1f} mm besides the lower edge loop, and not only between the valves. Check the position "
-                            "and size of the valves, then press 'Quick reset'.")
+                            f"{max(z):.1f} mm {where}. Check the position and size of the valves, then press 'Quick reset'.")
     bm.free()
 
 def thin_lower_basal_edge_loop(basal):
@@ -1354,7 +1360,7 @@ def thin_lower_basal_edge_loop(basal):
     bm.to_mesh(basal.data)
     bm.free()
     basal.data.update()
-    cons_print(f"Lower basal edge loop: {n} -> {n - len(pick)} nodes for an edge length of {h:.2f} mm.")
+    cons_print(f"Lower edge loop: {n} -> {n - len(pick)} nodes for an edge length of {h:.2f} mm.")
 
 def select_only_inner_basal_vertices():
     """Select all vertices in basal region except valve regions including the orifice edge loop and lower orifice loop"""
@@ -1423,9 +1429,9 @@ def mesh_connect_apical_and_basal(context):
     bpy.ops.object.select_all(action='DESELECT')
     for obj in selected_objects: obj.select_set(True)
     bpy.context.view_layer.objects.active = selected_objects[0]
-    if not check_node_connectivity(context):
-        raise PipelineError("Connect: the node-connectivity check failed (see the System Console). Press 'Quick reset' and "
-                            "try another 'Threshold for basal region removal' or other valve positions.")
+    error = check_node_connectivity(context)
+    if error: raise PipelineError(f"Connect: {error} Press 'Quick reset'. {RETRY_TIP}")
+    bpy.ops.object.select_all(action='DESELECT') # As before: later steps such as add_aorta() must not transform the frames.
     return True
 
 def check_uebergang_rims(context, basal, frames):
@@ -1434,28 +1440,27 @@ def check_uebergang_rims(context, basal, frames):
     The lower basal edge loop and each upper apical edge loop must be one closed loop, star-shaped about the long
     axis of the band, and the lower basal edge loop must lie above the upper apical one at every angle.
     """
-    tip = "Try another 'Threshold for basal region removal' or other valve positions."
     def rim(obj, group):
         bm = transfer_data_to_mesh(obj)
         loop = boundary_loop(bm, vertex_group_mask(obj, bm, (group,)))
         co = np.array([obj.matrix_world @ v.co for v in bm.verts])
         bm.free()
-        if loop is None: raise PipelineError(f"Connect: the edge loop '{group}' of '{obj.name}' is not one closed loop. {tip}")
+        if loop is None: raise PipelineError(f"Connect: the edge loop '{group}' of '{obj.name}' is not one closed loop. {RETRY_TIP}")
         return co[loop]
     lower = rim(basal, "lower_basal_edge_loop")
     c = rim(bpy.data.objects[context.scene.reference_object_name], "upper_apical_edge_loop")[:, :2].mean(0) # The long axis of the band.
     if not star_shaped(lower, c):
         raise PipelineError(f"Connect: the edge loop 'lower_basal_edge_loop' of '{basal.name}' does not go once around the "
-                            f"long axis without turning back. {tip}")
+                            f"long axis without turning back. {RETRY_TIP}")
     for obj in frames:
         upper = rim(obj, "upper_apical_edge_loop")
         if not star_shaped(upper, c):
             raise PipelineError(f"Connect: the edge loop 'upper_apical_edge_loop' of '{obj.name}' does not go once around "
-                                f"the long axis without turning back. {tip}")
+                                f"the long axis without turning back. {RETRY_TIP}")
         th = np.concatenate([loop_angles(upper, c), loop_angles(lower, c)]) # Both rims are linear between these angles.
         if np.any(rim_at(lower, c, th)[:, 2] <= rim_at(upper, c, th)[:, 2]):
             raise PipelineError(f"Connect: the edge loop 'lower_basal_edge_loop' does not lie above the edge loop "
-                                f"'upper_apical_edge_loop' of '{obj.name}' at every angle. {tip}")
+                                f"'upper_apical_edge_loop' of '{obj.name}' at every angle. {RETRY_TIP}")
 
 def combine_with_band(context, basal, reference, frames):
     """Approaches 3 and 4: join every frame with the basal region and fill the Übergang with the band built once on the reference"""
@@ -1474,40 +1479,45 @@ def combine_with_band(context, basal, reference, frames):
     finally:
         for obj in frames: obj.hide_set(False)
 
+# A new node of the band: the point at weight cut_w between the nodes cut_a and cut_b of the edge loop at the cut, the
+# same on the lower edge loop, mixed by the row height t (0 at the cut, 1 at the lower edge loop).
+BandNode = namedtuple("BandNode", "cut_a cut_b cut_w lower_a lower_b lower_w t")
+
 def build_band(obj, n_apical):
     """Plan the band between the upper apical and the lower basal edge loop of the reference.
 
-    k rows of about h*sqrt(3)/2 and loops with a node spacing of about h, matched by the angle about the long axis
+    Rows of about h*sqrt(3)/2 and loops with a node spacing of about h, matched by the angle about the long axis
     and joined like a zipper. Every new node is a fixed blend of two nodes of each rim, so every frame replays the
     same nodes and triangles and all frames keep one topology.
     """
     bm = transfer_data_to_mesh(obj)
     co = np.array([v.co[:] for v in bm.verts])
-    S = boundary_loop(bm, vertex_group_mask(obj, bm, ("upper_apical_edge_loop",)))
-    U = boundary_loop(bm, vertex_group_mask(obj, bm, ("lower_basal_edge_loop",)))
+    cut_loop = boundary_loop(bm, vertex_group_mask(obj, bm, ("upper_apical_edge_loop",)))
+    lower_loop = boundary_loop(bm, vertex_group_mask(obj, bm, ("lower_basal_edge_loop",)))
     excluded = vertex_group_mask(obj, bm, ("AV", "MV", "lower_basal_edge_loop"))
     excluded[:n_apical] = True # h comes from the basal region only.
     h = median_edge_length(co, mesh_edges(bm), excluded)
     bm.free()
-    c = co[S, :2].mean(0)
+    axis_xy = co[cut_loop, :2].mean(0)
     dense = np.linspace(-np.pi, np.pi, 2049)[:-1]
-    Sd, Ud = rim_at(co[S], c, dense), rim_at(co[U], c, dense)
-    H = np.median(np.linalg.norm(Ud - Sd, axis=1))
-    k = max(1, round(H / (h * np.sqrt(3) / 2)))
+    cut_dense, lower_dense = rim_at(co[cut_loop], axis_xy, dense), rim_at(co[lower_loop], axis_xy, dense)
+    height = np.median(np.linalg.norm(lower_dense - cut_dense, axis=1))
+    rows = max(1, round(height / (h * np.sqrt(3) / 2)))
     n0 = len(co)
-    loops = [(S, loop_angles(co[S], c))]
-    verts = [] # (a, b, wa, c, d, wc, t) per new node
-    for j in range(1, k):
-        t = j / k
-        C = (1 - t) * Sd + t * Ud
-        s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.roll(C, -1, 0) - C, axis=1))])
-        n = max(3, round(s[-1] / h))
-        th = np.interp(np.arange(n) * s[-1] / n, s, np.concatenate([dense, [np.pi]])) # Equal arc length.
-        a, b, wa = rim_blend(co[S], c, th)
-        cc, d, wc = rim_blend(co[U], c, th)
-        verts += [(S[a[i]], S[b[i]], wa[i], U[cc[i]], U[d[i]], wc[i], t) for i in range(n)]
-        loops.append((np.arange(n0 + len(verts) - n, n0 + len(verts)), th))
-    loops.append((U, loop_angles(co[U], c)))
+    loops = [(cut_loop, loop_angles(co[cut_loop], axis_xy))]
+    verts = [] # One BandNode per new node.
+    for j in range(1, rows):
+        t = j / rows
+        row = (1 - t) * cut_dense + t * lower_dense
+        arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.roll(row, -1, 0) - row, axis=1))])
+        n = max(3, round(arc[-1] / h))
+        angles = np.interp(np.arange(n) * arc[-1] / n, arc, np.concatenate([dense, [np.pi]])) # Equal arc length.
+        ca, cb, cw = rim_blend(co[cut_loop], axis_xy, angles)
+        la, lb, lw = rim_blend(co[lower_loop], axis_xy, angles)
+        verts += [BandNode(cut_loop[ca[i]], cut_loop[cb[i]], cw[i], lower_loop[la[i]], lower_loop[lb[i]], lw[i], t)
+                  for i in range(n)]
+        loops.append((np.arange(n0 + len(verts) - n, n0 + len(verts)), angles))
+    loops.append((lower_loop, loop_angles(co[lower_loop], axis_xy)))
     faces = []
     for (lo, tl), (up, tu) in zip(loops[:-1], loops[1:]):
         ol, ou = np.argsort(tl), np.argsort(tu)
@@ -1522,7 +1532,7 @@ def build_band(obj, n_apical):
             else:
                 faces.append((lo[i % nl], up[(j + 1) % nu], up[j % nu]))
                 j += 1
-    cons_print(f"Connect: band of {k} rows with an edge length of {h:.2f} mm, {len(verts)} new nodes and {len(faces)} triangles per frame.")
+    cons_print(f"Connect: band of {rows} rows with an edge length of {h:.2f} mm, {len(verts)} new nodes and {len(faces)} triangles per frame.")
     return verts, faces
 
 def apply_band(obj, band):
@@ -1530,8 +1540,9 @@ def apply_band(obj, band):
     verts, faces = band
     bm = transfer_data_to_mesh(obj)
     co = np.array([v.co[:] for v in bm.verts])
-    for a, b, wa, c, d, wc, t in verts:
-        bm.verts.new((1 - t) * ((1 - wa) * co[a] + wa * co[b]) + t * ((1 - wc) * co[c] + wc * co[d]))
+    for p in verts:
+        bm.verts.new((1 - p.t) * ((1 - p.cut_w) * co[p.cut_a] + p.cut_w * co[p.cut_b])
+                     + p.t * ((1 - p.lower_w) * co[p.lower_a] + p.lower_w * co[p.lower_b]))
     bm.verts.ensure_lookup_table()
     for f in faces: bm.faces.new([bm.verts[i] for i in f])
     bm.to_mesh(obj.data)
@@ -1895,7 +1906,7 @@ def smooth_uebergang(context, obj, n_apical):
     """
     scene = context.scene
     T, V = scene.remove_basal_threshold, scene.min_valves
-    tip = "Press 'Quick reset' and try another 'Threshold for basal region removal' or other valve positions."
+    tip = f"Press 'Quick reset'. {RETRY_TIP}"
     deselect_object_vertices(obj)
     bm = transfer_data_to_mesh(obj)
     bm.verts.ensure_lookup_table()
@@ -1912,8 +1923,8 @@ def smooth_uebergang(context, obj, n_apical):
     if not window.any():
         raise PipelineError(f"Connect: '{obj.name}' has no apical node {AXIS_WINDOW[1]:g} to {AXIS_WINDOW[0]:g} mm below the cut "
                             f"to find the long axis for the smoothing of the Übergang. {tip}")
-    c = X[window, :2].mean(0)
-    q = X[:, :2] - c
+    axis_xy = X[window, :2].mean(0)
+    q = X[:, :2] - axis_xy
     r, th = np.hypot(q[:, 0], q[:, 1]), np.arctan2(q[:, 1], q[:, 0])
     # The loft runs straight between the fixed neighbours of the free region, below (apical) and above (basal).
     e = triangle_edges(t)
@@ -1928,25 +1939,26 @@ def smooth_uebergang(context, obj, n_apical):
         raise PipelineError(f"Connect: in '{obj.name}' the upper fixed rim of the Übergang does not lie above the lower one "
                             f"at every angle. {tip}")
     loft = rb(th) + (X[:, 2] - zb(th)) / height * (rt(th) - rb(th))
-    C, mass = cotan_laplacian(X, t)
+    laplacian, mass = cotan_laplacian(X, t)
     rows = np.flatnonzero(~(valves | (~free & (cKDTree(X[valves]).query(X)[0] < HINGE_ZONE)))) # Hinge: no bending energy there.
-    Cr = C[rows]
-    ell = (V - T) / 2 # Tension length: the bend sits within ell above the cut.
-    Q = (Cr.T @ sp.diags(1 / mass[rows]) @ Cr + C / ell ** 2).tocsr()
-    f, b = np.flatnonzero(free), np.flatnonzero(~free)
-    w = r - loft
+    laplacian_rows = laplacian[rows]
+    tension = (V - T) / 2 # Tension length: the bend sits within it above the cut.
+    system = (laplacian_rows.T @ sp.diags(1 / mass[rows]) @ laplacian_rows + laplacian / tension ** 2).tocsr()
+    free_idx, fixed_idx = np.flatnonzero(free), np.flatnonzero(~free)
+    deviation = r - loft
     try:
-        w[f] = spla.splu(Q[f][:, f].tocsc()).solve(-(Q[f][:, b] @ w[b]))
+        rhs = -(system[free_idx][:, fixed_idx] @ deviation[fixed_idx])
+        deviation[free_idx] = spla.splu(system[free_idx][:, free_idx].tocsc()).solve(rhs)
     except RuntimeError as err:
         raise PipelineError(f"Connect: the smoothing of the Übergang of '{obj.name}' cannot be solved ({err}). {tip}") from err
-    if not np.isfinite(w[f]).all():
+    if not np.isfinite(deviation[free_idx]).all():
         raise PipelineError(f"Connect: the smoothing of the Übergang of '{obj.name}' gives no finite positions. {tip}")
-    r_new = loft + w
-    if np.any(r_new[f] <= 0):
-        raise PipelineError(f"Connect: the smoothing of the Übergang would push {int((r_new[f] <= 0).sum())} nodes of "
+    r_new = loft + deviation
+    if np.any(r_new[free_idx] <= 0):
+        raise PipelineError(f"Connect: the smoothing of the Übergang would push {int((r_new[free_idx] <= 0).sum())} nodes of "
                             f"'{obj.name}' across the long axis. {tip}")
-    X[f, 0] = c[0] + r_new[f] * np.cos(th[f])
-    X[f, 1] = c[1] + r_new[f] * np.sin(th[f])
+    X[free_idx, 0] = axis_xy[0] + r_new[free_idx] * np.cos(th[free_idx])
+    X[free_idx, 1] = axis_xy[1] + r_new[free_idx] * np.sin(th[free_idx])
     X = tangential_relax(X, t, ((free | (apical & (X[:, 2] > T - RELAX_DEPTH))) & ~valves).astype(float), RELAX_STEPS)
     vertex_indices, neighbour_indices, valence = build_vertex_neighbourhood(bm)
     X = taubin_smooth_vertices(X, vertex_indices, neighbour_indices, valence, (~valves).astype(float), 0.5, scene.final_sm_iter)
@@ -2350,11 +2362,16 @@ class MESH_OT_check_node_connectivity(bpy.types.Operator):
     bl_idname = 'heart.dev_check_node_connectivity'
     bl_label = 'Check node connectivity between all selected objects.'
     def execute(self, context):
-        check_node_connectivity(context)
+        error = check_node_connectivity(context)
+        if error: self.report({'ERROR'}, error)
         return{'FINISHED'}
 
 def check_node_connectivity(context):
-    """Check node-connectivity between all selected objects"""
+    """Check node-connectivity between all selected objects. Return None if they pass, else the printed error text."""
+    def fail(text):
+        text = "Node-connectivity check failed: " + text
+        cons_print(text)
+        return text
     vertices, edges, faces = ([] for i in range(3))
     for i, obj in enumerate(context.selected_objects):
         deselect_object_vertices(obj)
@@ -2365,12 +2382,13 @@ def check_node_connectivity(context):
         # Select vertices in edge loop with only two connecting vertices.
         for v in bm.verts:
             if len(get_neighbour_vertices(v)) <= 2: 
-                cons_print(f"Found a vertex with only 2 neighbour vertices in object {obj.name} with vertex index {v.index} at position {obj.matrix_world @ v.co}")
+                error = fail(f"object '{obj.name}' has a vertex with only 2 neighbour vertices (index {v.index}, at "
+                             f"{obj.matrix_world @ v.co}). It is selected.") # Before object mode, which frees v.
                 v.select = True
                 bm.select_flush_mode()
                 me.update()
                 bpy.ops.object.mode_set(mode='OBJECT')
-                return False
+                return error
         # Every edge must lie on exactly two faces: the surface is closed.
         bad_edges = [e for e in bm.edges if len(e.link_faces) != 2]
         open_edges = sum(len(e.link_faces) < 2 for e in bad_edges) # Counted here: the edges are gone in object mode.
@@ -2380,11 +2398,11 @@ def check_node_connectivity(context):
         me.update()
         bpy.ops.object.mode_set(mode='OBJECT') 
         if bad_edges:
-            cons_print(f"Node-connectivity check failed: object {obj.name} is not closed: {open_edges} open edges and "
-                       f"{len(bad_edges) - open_edges} edges on more than two faces. They are selected.")
-            return False
+            return fail(f"object '{obj.name}' is not closed: {open_edges} open edges and {len(bad_edges) - open_edges} "
+                        "edges on more than two faces. They are selected.")
     # Initialize the list of vertices, edges and faces each with their respective connecting vertices.
         if i == 0:
+            first = obj.name
             for v in obj.data.vertices: vertices.append(v.index)
             for e in obj.data.edges: edges.append([e.index, e.vertices[0] , e.vertices[1]])
             for f in obj.data.polygons: faces.append([f.index, f.vertices[0], f.vertices[1], f.vertices[2]])
@@ -2392,31 +2410,26 @@ def check_node_connectivity(context):
     # Checks for the length of vertices, edges and faces.
             # Check if the amount of vertices matches.
             if len(obj.data.vertices) != len(vertices):
-                cons_print(f"Object: {obj.name} has mismatching amount of vertices.")
-                return False
+                return fail(f"object '{obj.name}' has another number of vertices than '{first}'.")
             # Check if the amount of edges matches.
             if len(obj.data.edges) != len(edges):
-                cons_print(f"Object: {obj.name} has mismatching amount of edges.")
-                return False
+                return fail(f"object '{obj.name}' has another number of edges than '{first}'.")
             # Check if the amount of faces matches.
             if len(obj.data.polygons) != len(faces):
-                cons_print(f"Object: {obj.name} has mismatching amount of faces.")
-                return False
+                return fail(f"object '{obj.name}' has another number of faces than '{first}'.")
     # Connectivity checks. 
             # Face-connectivity check.
             for counter, f in enumerate(obj.data.polygons):
                 if not (faces[counter][0] == f.index and faces[counter][1]== f.vertices[0] and faces[counter][2] ==  f.vertices[1] and faces[counter][3] ==  f.vertices[2]):
-                    cons_print(f"Face mismatch in object: {obj.name} at face {f.index} with face-center at {f.center}.") 
                     f.select = True # Select problematic face.
-                    return False
+                    return fail(f"object '{obj.name}' differs from '{first}' at face {f.index} (centre {f.center}).")
             # Edge-connectivity check.
             for counter, e in enumerate(obj.data.edges):
                 if not (edges[counter][0] == e.index and edges[counter][1]== e.vertices[0] and edges[counter][2] ==  e.vertices[1]):
-                    cons_print(f"Edge mismatch in object: {obj.name} at edge {e.index}.")
                     e.select = True # Select problematic edge.
-                    return False  
+                    return fail(f"object '{obj.name}' differs from '{first}' at edge {e.index}.")
     cons_print(f"Node-connectivity matched for all {len(context.selected_objects)} selected elements.")
-    return True
+    return None
 
 class MESH_OT_ApproachSelection(bpy.types.Operator):
     """Select approach"""
@@ -3116,8 +3129,10 @@ class MESH_OT_export_ventricle(bpy.types.Operator):
         view_layer.objects.active = ventricles[0]
 
         # This prints success message itself if everything is fine
-        if not check_node_connectivity(context):
+        error = check_node_connectivity(context)
+        if error:
             restore_selection()
+            self.report({'ERROR'}, error)
             return {'CANCELLED'}
 
         # ------------------------------------------------------------------

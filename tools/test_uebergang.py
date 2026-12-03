@@ -1,11 +1,11 @@
-"""T5: headless reconstruction of the Übergang against the add-on before P17. Run by hand, not in tools/check.py:
+"""T5: headless reconstruction of the Übergang against the add-on before the band was built. Run by hand, not in tools/check.py:
 
     blender -b --factory-startup --python tools/test_uebergang.py [-- --base REV]
 
 Needs Blender 3.1 with the Python packages of the add-on. Every run starts its own Blender on a temp copy of
 GVR-Pipeline.blend (the repo file is never saved) and does Remove basal, Create basal and Connect like 'Quick
 reconstruction', once with the add-on of this working tree ('new') and once with the add-on of commit REV ('today',
-default 8e1dee4, the last commit before P17). Valve sizes, cut, reference and approach are always set explicitly.
+default 8e1dee4, the last commit before the band). Valve sizes, cut, reference and approach are always set explicitly.
 Background mode has no window, so for both add-ons LoopTools' 'view' plane is the top view normal (0, 0, 1), the switch
 of the view is skipped and the session log is off.
 
@@ -20,7 +20,8 @@ Hard criteria (exit code 1 if one fails), approach 4:
   volume    per frame |V_new / V_input - 1| - |V_today / V_input - 1| <= 3 percentage points; reported only for the
             mean reference
 Approach 5: vertices and triangles of every frame bit-identical to today. Node-connectivity check: a copy of a frame
-without one triangle fails it and ends in Object mode. Reported only: the stroke volume error against the input.
+without one triangle fails it, returns an error text that names the frame, and ends in Object mode. Reported only:
+the stroke volume error against the input.
 """
 import argparse
 import json
@@ -118,7 +119,7 @@ def run(spec, out):
         for o in bpy.data.objects:
             o.select_set(o == copy)
         bpy.context.view_layer.objects.active = copy
-        dump["netcheck/passed"] = bool(g.check_node_connectivity(bpy.context))
+        dump["netcheck/error"] = str(g.check_node_connectivity(bpy.context)) # "None" when it passes, else the error text
         dump["netcheck/mode"] = copy.mode
     np.savez(out, **dump)
 
@@ -193,7 +194,7 @@ def valves_same(new, today):
 
 
 def quality(r):
-    """B1, B2, B3 of the worst frame; windows as in the acceptance of P17 (edges by their middle, triangles by centroid)."""
+    """B1, B2, B3 of the worst frame; windows as in the acceptance criteria of the band (edges by their middle, triangles by centroid)."""
     T, H, V = (float(r["meta/" + k]) for k in "THV")
     worst = [np.inf, np.inf, np.inf]
     for f in frames(r):
@@ -237,7 +238,7 @@ def judge(name, cut, mean, approach, new, today):
               ("valves", valves_same(new, today), "AV and MV nodes sorted against today")]
     qn, qt = quality(new), quality(today)
     for i, key in enumerate(("B1", "B2", "B3")):
-        # Mean reference (Q45): raw apical nodes at the cut keep B2 below 1 and the reference-sized basal region adds
+        # Mean reference: raw apical nodes at the cut keep B2 below 1 and the reference-sized basal region adds
         # volume to the smallest frames, so not worse than today and volume reported only; the user checks the shape.
         limit = LIMITS[key] if cut == 42 and not mean else qt[i]
         result.append((key, qn[i] >= limit, f"{qn[i]:.2f} (today {qt[i]:.2f}, limit {limit:.2f})"))
@@ -247,16 +248,17 @@ def judge(name, cut, mean, approach, new, today):
     result.append(("volume", mean or points.max() <= VOLUME_POINTS,
                    f"worst frame {points.max():+.2f} points ({'reported only' if mean else f'limit {VOLUME_POINTS:+.2f}'}); "
                    f"stroke volume error {sv_new:+.2f} % (today {sv_today:+.2f} %, reported only)"))
-    if "netcheck/passed" in new:
-        failed, mode = not bool(new["netcheck/passed"]), str(new["netcheck/mode"])
-        result.append(("node-connectivity check", failed and mode == "OBJECT",
-                       f"one triangle deleted: {'fails' if failed else 'passes'}, ends in {mode} mode"))
+    if "netcheck/error" in new:
+        error, mode = str(new["netcheck/error"]), str(new["netcheck/mode"])
+        named = "'netcheck'" in error and "not closed" in error # The text names the frame and the fault.
+        result.append(("node-connectivity check", named and mode == "OBJECT",
+                       f"one triangle deleted: {error!r}, ends in {mode} mode"))
     return result
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="T5: headless reconstruction of the Übergang against the add-on before P17")
-    ap.add_argument("--base", default=BASE, help=f"commit of the add-on before P17 (default {BASE})")
+    ap = argparse.ArgumentParser(description="T5: headless reconstruction of the Übergang against the add-on before the band was built")
+    ap.add_argument("--base", default=BASE, help=f"commit of the add-on before the band (default {BASE})")
     args = ap.parse_args(argv)
     failed = 0
     with tempfile.TemporaryDirectory(prefix="gvr_t5_") as tmp:
