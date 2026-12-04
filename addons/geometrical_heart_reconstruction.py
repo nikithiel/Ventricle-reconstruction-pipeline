@@ -1232,14 +1232,13 @@ def connect_valve_orifice_reference(context, valve_mode, valve_index):
     build_valve_surface(context, obj, valve_mode = valve_mode, ratio = 1, valve_index = valve_index) # Create valve interface nodes.
     bpy.ops.object.mode_set(mode='EDIT') # Change selection mode in edit mode for brige loop operator.
     selected_edges_before_indices, selected_edges_before_verts = get_selected_edges(obj)
-    
-    bpy.ops.mesh.quads_convert_to_tris(quad_method='BEAUTY', ngon_method='BEAUTY')
-    
-    # Get active object in Edit Mode
-    ob = bpy.context.edit_object
-    me = ob.data
+
+    me = obj.data
     bm = bmesh.from_edit_mesh(me)
 
+    for v in bm.verts:
+        v.select = False
+            
     # Select boundary vertices
     for e in bm.edges:
         if e.is_boundary:
@@ -1248,10 +1247,11 @@ def connect_valve_orifice_reference(context, valve_mode, valve_index):
                 
     bpy.ops.object.vertex_group_set_active(group=str("lower_basal_edge_loop"))
     bpy.ops.object.vertex_group_deselect()
-                
+    
+    bm = bmesh.from_edit_mesh(me)
+    bm.select_flush_mode()
     bmesh.update_edit_mesh(me)
 
-    #bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=0)
     bpy.ops.mesh.bridge_edge_loops(type='CLOSED')
     
     selected_edges_after_indices, selected_edges_after_verts = get_selected_edges(obj)
@@ -1684,7 +1684,10 @@ def bridge_edges_ventricle(obj, new_edges_vert_indices):
     bm = bmesh.from_edit_mesh(obj.data)
     bm.verts.ensure_lookup_table()
     for a, b in new_edges_vert_indices: # Create connecting edges between all vertex pairs a and b and keep them selected.
-        bm.edges.new((bm.verts[a], bm.verts[b]))
+        try:
+            bm.edges.new((bm.verts[a], bm.verts[b]))
+        except:
+            pass
         bm.verts[a].select = True
         bm.verts[b].select = True
     # Create faces between all selected connecting edges (Wireframe to Surface-mesh).
@@ -3832,7 +3835,7 @@ def export_object_to_stl(obj, filepath, depsgraph=None):
     eval_obj.to_mesh_clear()
 
 class MESH_OT_object_transform(bpy.types.Operator):
-    """Reshape mesh object to preserve mesh connetivity and topology between objects. Currently uses the object with max mesh count as reference (WIP)"""
+    """Function hijacked for testing"""
     bl_idname = 'heart.object_transform'
     bl_label = 'Object Transformation'
     def execute(self,context):
@@ -3842,7 +3845,27 @@ class MESH_OT_object_transform(bpy.types.Operator):
         # Experimental for testing edge bridge
         selected_objects = context.selected_objects
         
-        #bpy.ops.mesh.looptools_bridge(cubic_strength=1, interpolation='linear', loft=False, loft_loop=False, min_width=100, mode='shortest', remove_faces=False, reverse=False, segments=1, twist=0)
+        # Get active object in Edit Mode
+        ob = bpy.context.edit_object
+        me = ob.data
+        bm = bmesh.from_edit_mesh(me)
+        
+        for v in bm.verts:
+            v.select = False
+
+        for e in bm.edges:
+            if e.is_boundary:
+                for v in e.verts:
+                    v.select = True
+                    
+        bmesh.update_edit_mesh(me)
+                    
+        bpy.ops.object.vertex_group_set_active(group=str("lower_basal_edge_loop"))
+        bpy.ops.object.vertex_group_deselect()
+        
+        bm = bmesh.from_edit_mesh(me)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(me)
         bpy.ops.mesh.bridge_edge_loops(type='CLOSED')
         return{"FINISHED"}
 
