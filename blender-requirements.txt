@@ -6,3 +6,4 @@ matplotlib
 PyQt5
 trimesh
 pandas
+gmsh

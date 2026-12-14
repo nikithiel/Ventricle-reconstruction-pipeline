@@ -19,7 +19,7 @@ Video walking through installation: https://www.youtube.com/watch?v=cKEKuLW4oYE
 ```bash
 py -3.12 -m venv .venv-blender
 python.exe -m pip install -U pip wheel setuptools
-pip install open3d numba scipy
+pip install open3d numba scipy gmsh
 ```
 ## Running Blender with Python environment variables
 Windows: Run Powershell or any other terminal \
@@ -42,7 +42,9 @@ subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 
 subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 'PyQt5'])
 subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 'trimesh'])
 subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 'pandas'])
+subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 'gmsh'])
 ```
+Connect needs gmsh in approaches 3 and 4 to even out the triangles of the basal region; restart Blender after installing it.
 If pip is missing (Output 0 in Blender Python console):
 ```bash
 import ensurepip
@@ -55,11 +57,12 @@ main(args=['install','matplotlib'])
 main(args=['install','PyQt5'])
 main(args=['install','trimesh'])
 main(args=['install','pandas'])
+main(args=['install','gmsh'])
 ```
 ## Installation of Blender case with addons
 In Blender go to Edit→Preferences→Add-ons:
 - Search *LoopTools* → check *Mesh: LoopTools* → Save Preferences.
-- Install stl_plot.py, valve_geometry.py, calculate_valve_diameters.py, session_log.py, load_settings.py and then geometrical_heart_reconstruction.py (**in this order**) from the `addons` folder of the repository → search *Geometrical heart* → check *Add Mesh: Geometrical heart reconstruction*
+- Install stl_plot.py, valve_geometry.py, calculate_valve_diameters.py, session_log.py, load_settings.py, remesh_gmsh.py, _volume_compare_subprocess.py and then geometrical_heart_reconstruction.py (**in this order**) from the `addons` folder of the repository → search *Geometrical heart* → check *Add Mesh: Geometrical heart reconstruction*
 - Open the GVR-Pipeline.blend scene from the repository → after that a new category should appear on the right side of the 3D Viewport called 'GVR-Pipeline'. Clicking it will open panels containing buttons, etc. used for the pipeline.
 ## Merge imperm into res
 The porous valve zones used to have three parts: *perm*, *res* and *imperm* (the outer band at the annulus). *imperm* is now part of *res*: the CFD lets the flow pass the whole valve disc, and *Calculate valve sizes* scales that disc to the fitted area. A `GVR-Pipeline.blend` from before this change still holds the templates `A3_*_imperm`, `A4_*_imperm` and `A5_AV_imperm`, and the pipeline stops with an error until they are merged. Do this once:
@@ -188,9 +191,11 @@ Every step triangulates the geometry it creates, so all reconstructed objects (v
     \
     **Approaches 3 and 4:** Every frame keeps its upper apical edge loop as it is, so it is not doubled. The lower edge loop of the basal region is the thinned one from 'Create basal region'. A band of triangles, the Übergang, fills the gap between the two loops; no Looptools bridge is used. The band is planned once on the reference ventricle: rows and loops with about the edge length of the basal region, matched by the angle around the long axis of the ventricle. Every new node is a fixed mix of nodes of both edge loops, so all frames get the same nodes and triangles.\
     \
-    Then only the distance of the nodes from the long axis changes, so that the wall bends as little as possible from the cut upwards; the angle and the height of every node stay. The valve discs are pinned. The area between the valves (in the top view the hull around all valve nodes) stays as the basal region built it, and the wall outside it is free. Finally the whole ventricle except the valve discs is relaxed with the volume preserving Taubin pass.\
+    Then the Übergang is smoothed in every frame. The basal region except the valve discs, the band and the apical wall down to about 10 mm below the cut may move; on the apical wall the movement fades out downwards, so the data from the imaging stays as it is further down. The smoothing looks for the smoothest wall: no bumps or dents, the wall runs down from the edge of each valve instead of running in under it, and it does not narrow under a valve that sits further out than the wall below. Each frame is computed until its shape no longer changes, so the basal region follows the heart cycle calmly instead of moving in and out several times. The volume of each frame stays about the same, and the valve discs do not change. Finally the whole ventricle except the valve discs is relaxed with the volume preserving Taubin pass. This smoothing takes a few seconds per frame, up to about half a minute for a fine frame; Blender does not respond meanwhile, the System Console shows the progress.\
     \
-    Before any frame is changed, Connect checks that both edge loops go once around the long axis without turning back and that the basal one lies above the apical one at every angle. Otherwise it stops with a message and the scene stays as it was. During the smoothing it stops with a message if a frame cannot be smoothed, for example if a node would be pushed across the long axis; the frames before are then connected already, so press 'Quick reset' first. In both cases try another 'Threshold for basal region removal' or other valve positions.\
+    After the smoothing the basal region and the Übergang get new, even triangles, planned once on the reference ventricle with the package gmsh: their size grows evenly from the small triangles at the valve rims to the triangles of the imaging data at the cut, and the corners of narrow triangles are widened along the smoothed surface. The valve discs and the apical part below the cut keep their nodes, the shape stays as smoothed, and all frames get the same nodes and triangles. If gmsh fails, Connect keeps the smoothed frames with their uneven triangles and shows a warning. At the end Connect also warns if the surface of a frame folds over, for example with the aortic valve far outside the cut edge; such a mesh can intersect itself, so check it before a simulation.\
+    \
+    Before any frame is changed, Connect checks that the package gmsh and the add-on file remesh_gmsh.py are installed, that both edge loops go once around the long axis without turning back and that the basal one lies above the apical one at every angle. Otherwise it stops with a message and the scene stays as it was. During the smoothing it stops with a message if a frame cannot be smoothed, for example if the frame is not a closed surface or the calculation gives no result; the frames before are then connected already, so press 'Quick reset' first. In both cases try another 'Threshold for basal region removal' or other valve positions.\
     \
     **Approach 5:** This creates a copy of the reference basal region for all apical region ventricle objects and connects them with the looptools_bridge function from the Blender addon Looptools. Since this connection creates long quadrangular faces, the faces need to be split using an integrated insetting algorithm leading to faces where the deviation of edge lengths are reduced. After that the faces are triangulated and iteratively smoothed. These processes are done for the reference ventricle object first and then copied to the other ventricles to remain node-connectivity.\
     \

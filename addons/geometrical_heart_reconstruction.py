@@ -15,7 +15,8 @@ import numba as nb
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
-from scipy.spatial import Delaunay, cKDTree
+from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.spatial import ConvexHull
 import bmesh
 import math
 from collections import namedtuple
@@ -28,6 +29,7 @@ import uuid
 import sys
 import subprocess
 import importlib.util
+import tempfile
 import textwrap
 import time
 import warnings
@@ -37,6 +39,10 @@ matplotlib.use('Qt5Agg')
 import matplotlib.pyplot as plt
 
 import multiprocessing as mp
+try:
+    from threadpoolctl import threadpool_limits # Comes with open3d (through scikit-learn), no new package.
+except ImportError: # shortcut: without it BLAS keeps all threads and single frames of Connect can take minutes; install threadpoolctl then.
+    from contextlib import nullcontext as threadpool_limits
 
 from pathlib import Path
 
@@ -1379,13 +1385,15 @@ class MESH_OT_connect_apical_and_basal(bpy.types.Operator):
     bl_idname = 'heart.connect_apical_and_basal'
     bl_label = 'Connect apical and basal region of ventricle.'
     def execute(self, context):
+        notes = []
         try:
-            if not mesh_connect_apical_and_basal(context): return {'CANCELLED'}
+            if not mesh_connect_apical_and_basal(context, notes): return {'CANCELLED'}
         except PipelineError as err: return report_error(self, err)
-        return {'FINISHED'} 
+        for note in notes: self.report({'WARNING'}, note)
+        return {'FINISHED'}
         
-def mesh_connect_apical_and_basal(context):
-    """Connect apical and basal region of ventricle"""
+def mesh_connect_apical_and_basal(context, notes=None):
+    """Connect apical and basal region of ventricle; warnings for the user are appended to the list notes"""
     cons_print("Connecting apical and basal regions...")
     selected_objects = context.selected_objects
     if not selected_objects:
@@ -1416,14 +1424,25 @@ def mesh_connect_apical_and_basal(context):
             # Hide current basal region to improve solution speed as Blender does not need to render all objects at the same time.
             curr_basal.select_set(False)
             curr_basal.hide_set(True)
-    if context.scene.approach == 5:
+    a34 = context.scene.approach != 5 # Approaches 3 and 4 build the band, smooth and remesh it.
+    def warn(text): # Into the console, and with Quick reconstruction into its notes.
+        cons_print(text)
+        if notes is not None: notes.append(text)
+    if not a34:
         # Create initial connection using a reference copy.
         reference = copy_object(context.scene.reference_object_name, "reference")
         if not combine_apical_and_basal_region(context, basal_regions, reference, selected_objects): return False
     else:
+        if not gmsh_loads(): # Before the first frame is changed.
+            raise PipelineError("Connect: the Python package 'gmsh' is missing or does not load. Install it in Blender's "
+                                "Python like the other packages (README, installation) and restart Blender.")
+        if not REMESH_SCRIPT.exists():
+            raise PipelineError(f"Connect: the file '{REMESH_SCRIPT.name}' is missing next to the add-on. Install it "
+                                "like the other files of the add-on (README, installation).")
         check_uebergang_rims(context, basal_regions[0], selected_objects) # Before the first frame is changed.
         reference = copy_object(context.scene.reference_object_name, "reference")
-        combine_with_band(context, basal_regions[0], reference, selected_objects)
+        warning = combine_with_band(context, basal_regions[0], reference, selected_objects)
+        if warning: warn(warning)
     cleanup_basal_region(context) # Cleanup: Delete basal regions.
     # All frames must be closed and share one topology.
     bpy.ops.object.select_all(action='DESELECT')
@@ -1431,6 +1450,11 @@ def mesh_connect_apical_and_basal(context):
     bpy.context.view_layer.objects.active = selected_objects[0]
     error = check_node_connectivity(context)
     if error: raise PipelineError(f"Connect: {error} Press 'Quick reset'. {RETRY_TIP}")
+    folded = folded_frames(selected_objects) if a34 else []
+    if folded:
+        warn(f"Connect: the surface folds over in {len(folded)} of {len(selected_objects)} frames (folded edges: "
+             f"{', '.join(folded)}). Such a mesh can intersect itself; check it before a simulation, for example with "
+             f"the aortic valve further inside the cut edge.")
     bpy.ops.object.select_all(action='DESELECT') # As before: later steps such as add_aorta() must not transform the frames.
     return True
 
@@ -1463,7 +1487,8 @@ def check_uebergang_rims(context, basal, frames):
                                 f"'upper_apical_edge_loop' of '{obj.name}' at every angle. {RETRY_TIP}")
 
 def combine_with_band(context, basal, reference, frames):
-    """Approaches 3 and 4: join every frame with the basal region and fill the Übergang with the band built once on the reference"""
+    """Approaches 3 and 4: join every frame with the basal region, fill the Übergang with the band built once on the
+    reference, smooth it and even out the triangles. Return the warning of remesh_uebergang or None."""
     for obj in frames:
         obj.select_set(False)
         obj.hide_set(True)
@@ -1471,11 +1496,13 @@ def combine_with_band(context, basal, reference, frames):
     try:
         band = build_band(reference, prepare_geometry_for_bridging(reference, basal))
         bpy.data.objects.remove(reference, do_unlink=True)
-        for obj in frames:
+        for k, obj in enumerate(frames, 1):
+            cons_print(f"Connect: smoothing the Übergang of '{obj.name}' ({k} of {len(frames)})...") # Blender does not respond meanwhile.
             n_apical = prepare_geometry_for_bridging(obj, basal)
             apply_band(obj, band)
             smooth_uebergang(context, obj, n_apical)
             obj.hide_set(True)
+        return remesh_uebergang(context, frames, n_apical)
     finally:
         for obj in frames: obj.hide_set(False)
 
@@ -1889,77 +1916,34 @@ def smooth_connection_and_basal_region(context, obj, smoothing_iter_factor):
     bm.to_mesh(obj.data)
     bm.free()
 
-# Smoothing of the Übergang in approaches 3 and 4. Fixed, not settings, and so far only tried on the example case.
-HINGE_ZONE = 2.5 # mm: fixed nodes this close to a valve node keep their position but not their slope, so the wall bends there like a hinge.
-FOURIER_DEGREE = 6 # Smoothness of the two fixed rims of the loft around the long axis.
-RELAX_STEPS = 20 # Steps of the tangential relaxation that evens out the triangles after the solve without changing the shape.
-RELAX_DEPTH = 1.0 # mm: apical nodes down to this depth below the cut take part in the relaxation.
-AXIS_WINDOW = (22.0, 4.0) # mm below the cut: the apical nodes in this window give the long axis; the wall there is straight.
+# Smoothing of the Übergang in approaches 3 and 4: the free nodes minimise an energy (see _kern). Fixed, not settings.
+ZONE = 10.0 # mm below the cut: apical nodes down to here may move, and their shift fades out to zero there.
+A_BEND, A_CONC = 1.0, 7.0 # Weight of bending and extra weight of concave bending: dents and kinks look worst.
+W_RIM = 1000.0 # Weight of the rim and support terms: high enough to act as hard limits.
+RIM_DEPTH, RIM_MARGIN = 3.0, 12.0 # mm along the mesh, deg: the wall this close to a valve rim leaves the valve plane at 90 + RIM_MARGIN deg or more; the margin covers coarse triangles at a small rim.
+SUP_TOL = 0.5 # mm: how far the wall may sink inside the hull of the valve rims and the raw data at T - ZONE; stops a waist under a valve.
+L0, LA = 0.02, 0.5 # Weight that keeps the raw data at the cut, and its growth towards the end of the zone.
+MU, MU_S, MU_T = 0.2, 1.0, 1.0 # Membrane tension against bulging, edge springs against squeezing at the rim, hold against sliding along the surface.
+W_VOL, VOL_HI, VOL_LO = 1e6, 0.01, 0.03 # The volume stays within VOL_HI above and VOL_LO below its reference.
+OUTER, RELAX = 4, 3 # Solves, with RELAX steps of tangential relaxation before each further one to even out the triangles.
+GN_IT, GN_STEP = 100, 0.02 # Gauss-Newton: at most GN_IT steps; converged when a full step moves no coordinate by more than GN_STEP mm.
 
 def smooth_uebergang(context, obj, n_apical):
-    """Smooth the Übergang of a frame by bending only the radius of the free nodes about the long axis.
+    """Smooth the Übergang of a frame: the free nodes take the shape of least energy (uebergang_kern), then Taubin.
 
-    Free are the nodes of the basal region and the band below the lowest valve node, the apical nodes above the
-    cut and the wall outside the Klappenfeld (top view hull of the valve nodes); valve nodes are never free. The
-    deviation of the radius from a loft between the fixed rims is made as unbent as possible (biharmonic, with a
-    tension that keeps the bend within (V - T) / 2 above the cut). Angle and height of every node stay.
+    Free are all nodes except the valve discs that are not apical (basal region, roof, wall under the valves and the
+    band) and the apical nodes down to ZONE mm below the cut. Solved until it converges or GN_IT steps are done (in a
+    very narrow roof the last steps still move single nodes by hundredths of a millimetre), so the result depends on the
+    frame only and the basal region does not swing in and out over the cycle.
     """
     scene = context.scene
-    T, V = scene.remove_basal_threshold, scene.min_valves
-    tip = f"Press 'Quick reset'. {RETRY_TIP}"
     deselect_object_vertices(obj)
     bm = transfer_data_to_mesh(obj)
     bm.verts.ensure_lookup_table()
+    X, t, valves = frame_arrays(obj, bm)
     Mw = np.array(obj.matrix_world)
-    local = np.array([v.co[:] for v in bm.verts], dtype=np.float64)
-    X = local @ Mw[:3, :3].T + Mw[:3, 3]
-    n = len(X)
-    t = np.array([[v.index for v in f.verts] for f in bm.faces], dtype=np.int64)
-    valves = vertex_group_mask(obj, bm, ("AV", "MV"))
-    apical = np.arange(n) < n_apical
-    free = ~valves & ((~apical & (X[:, 2] < V)) | (apical & (X[:, 2] > T)))
-    free |= ~valves & ~apical & (Delaunay(X[valves, :2]).find_simplex(X[:, :2]) < 0) # The wall outside the Klappenfeld.
-    window = apical & (X[:, 2] > T - AXIS_WINDOW[0]) & (X[:, 2] < T - AXIS_WINDOW[1])
-    if not window.any():
-        raise PipelineError(f"Connect: '{obj.name}' has no apical node {AXIS_WINDOW[1]:g} to {AXIS_WINDOW[0]:g} mm below the cut "
-                            f"to find the long axis for the smoothing of the Übergang. {tip}")
-    axis_xy = X[window, :2].mean(0)
-    q = X[:, :2] - axis_xy
-    r, th = np.hypot(q[:, 0], q[:, 1]), np.arctan2(q[:, 1], q[:, 0])
-    # The loft runs straight between the fixed neighbours of the free region, below (apical) and above (basal).
-    e = triangle_edges(t)
-    ring = np.zeros(n, bool)
-    ring[e[free[e[:, 1]], 0]] = True
-    ring[e[free[e[:, 0]], 1]] = True
-    ring &= ~free
-    bottom, top = ring & apical, ring & ~apical
-    rb, zb, rt, zt = (fourier_fit(th[m], y[m]) for m, y in ((bottom, r), (bottom, X[:, 2]), (top, r), (top, X[:, 2])))
-    height = zt(th) - zb(th)
-    if np.any(height <= 0):
-        raise PipelineError(f"Connect: in '{obj.name}' the upper fixed rim of the Übergang does not lie above the lower one "
-                            f"at every angle. {tip}")
-    loft = rb(th) + (X[:, 2] - zb(th)) / height * (rt(th) - rb(th))
-    laplacian, mass = cotan_laplacian(X, t)
-    rows = np.flatnonzero(~(valves | (~free & (cKDTree(X[valves]).query(X)[0] < HINGE_ZONE)))) # Hinge: no bending energy there.
-    laplacian_rows = laplacian[rows]
-    tension = (V - T) / 2 # Tension length: the bend sits within it above the cut.
-    system = (laplacian_rows.T @ sp.diags(1 / mass[rows]) @ laplacian_rows + laplacian / tension ** 2).tocsr()
-    free_idx, fixed_idx = np.flatnonzero(free), np.flatnonzero(~free)
-    deviation = r - loft
-    try:
-        rhs = -(system[free_idx][:, fixed_idx] @ deviation[fixed_idx])
-        deviation[free_idx] = spla.splu(system[free_idx][:, free_idx].tocsc()).solve(rhs)
-    except RuntimeError as err:
-        raise PipelineError(f"Connect: the smoothing of the Übergang of '{obj.name}' cannot be solved ({err}). {tip}") from err
-    if not np.isfinite(deviation[free_idx]).all():
-        raise PipelineError(f"Connect: the smoothing of the Übergang of '{obj.name}' gives no finite positions. {tip}")
-    r_new = loft + deviation
-    if np.any(r_new[free_idx] <= 0):
-        raise PipelineError(f"Connect: the smoothing of the Übergang would push {int((r_new[free_idx] <= 0).sum())} nodes of "
-                            f"'{obj.name}' across the long axis. {tip}")
-    X[free_idx, 0] = axis_xy[0] + r_new[free_idx] * np.cos(th[free_idx])
-    X[free_idx, 1] = axis_xy[1] + r_new[free_idx] * np.sin(th[free_idx])
-    X = tangential_relax(X, t, ((free | (apical & (X[:, 2] > T - RELAX_DEPTH))) & ~valves).astype(float), RELAX_STEPS)
+    local = np.array([v.co[:] for v in bm.verts], dtype=np.float64) # The valve nodes are written back from it.
+    X = uebergang_kern(X, t, valves, n_apical, scene.remove_basal_threshold, obj.name)
     vertex_indices, neighbour_indices, valence = build_vertex_neighbourhood(bm)
     X = taubin_smooth_vertices(X, vertex_indices, neighbour_indices, valence, (~valves).astype(float), 0.5, scene.final_sm_iter)
     local_new = (X - Mw[:3, 3]) @ np.linalg.inv(Mw[:3, :3]).T
@@ -1967,6 +1951,283 @@ def smooth_uebergang(context, obj, n_apical):
     for v in bm.verts: v.co = local_new[v.index]
     bm.to_mesh(obj.data)
     bm.free()
+
+def frame_arrays(obj, bm):
+    """World coordinates X, triangles t and the valve mask (AV, MV) of the frame obj, read from its bmesh bm"""
+    Mw = np.array(obj.matrix_world)
+    X = np.array([v.co[:] for v in bm.verts], dtype=np.float64) @ Mw[:3, :3].T + Mw[:3, 3]
+    t = np.array([[v.index for v in f.verts] for f in bm.faces], dtype=np.int64)
+    return X, t, vertex_group_mask(obj, bm, ("AV", "MV"))
+
+def uebergang_kern(X, t, valves, n_apical, T, name):
+    """_kern with BLAS on one thread: SuperLU calls BLAS, and with many threads single frames took minutes instead of seconds"""
+    with threadpool_limits(1):
+        return _kern(X, t, valves, n_apical, T, name)
+
+def _kern(X, t, valves, n_apical, T, name):
+    """Return the world coordinates X of the frame name with the Übergang smoothed (numpy and scipy only, no bpy).
+
+    Valve nodes and apical nodes deeper than ZONE below the cut T stay. The free nodes minimise
+      bending   per edge c (A_BEND th^2 + A_CONC min(th, 0)^2), th the dihedral angle (convex > 0), c = 3 |e|^2 / area
+      rim       W_RIM per wall node up to RIM_DEPTH along the mesh from a valve rim: how far it lies inside the valve's
+                prism widened by RIM_MARGIN, squared (no undercut at the rim)
+      raw data  per apical node in the zone w |x - x0|^2, w = L0 + LA s^2 / (1 - s)^2, s = depth below T / ZONE
+      membrane  MU per edge |e|^2 (taut) and MU_S per edge ((|e| - |e0|) / |e0|)^2 (springs)
+      hold      MU_T per node the squared shift along the surface since the last relaxation
+      support   W_RIM per wall node above T - ZONE (not the roof, whose normal points up by more than 0.5): how far it
+                lies more than SUP_TOL inside the convex hull of the valve rims and the raw data at T - ZONE, squared
+      volume    W_VOL (distance of the volume from the band [vref (1 - VOL_LO), vref (1 + VOL_HI)] / vref (1 + VOL_HI))^2,
+                vref the smaller of the volume before and that of a thin plate
+    with Gauss-Newton (sparse 2 J^T J, the volume as a rank-one term) and backtracking, OUTER times with weights, normals
+    and the nearest rim piece and hull side renewed each time.
+    """
+    tip = f"Press 'Quick reset'. {RETRY_TIP}"
+    X0, X, n = X.copy(), X.copy(), len(X)
+    apical = np.arange(n) < n_apical
+    zone = apical & (X0[:, 2] > T - ZONE)
+    free = ~valves & (~apical | zone)
+    fi = np.flatnonzero(free)
+    half_edges = _half_edges(t, n)
+    if half_edges is None:
+        raise PipelineError(f"Connect: '{name}' is not closed and consistently oriented, so its Übergang cannot be smoothed. {tip}")
+    a, b, c, d = half_edges
+    use = (free[a] | free[b] | free[c] | free[d]) & ~(valves[a] & valves[b] & (valves[c] | valves[d])) # Rim corner: a hinge.
+    a, b, c, d = a[use], b[use], c[use], d[use]
+    s = np.clip((T - X0[:, 2]) / ZONE, 0, 0.999)
+    w_raw = np.where(zone, L0 + LA * s ** 2 / (1 - s) ** 2, 0.0)
+    e = triangle_edges(t)
+    G = sp.coo_matrix((np.linalg.norm(X0[e[:, 0]] - X0[e[:, 1]], axis=1), (e[:, 0], e[:, 1])), shape=(n, n)).tocsr()
+    kl = _valves(X0, t, valves)
+    for k in kl: # Nodes near the rim along the mesh: a fixed set, so no node escapes the rim term by moving.
+        dist = dijkstra(G, directed=False, indices=np.unique(k["seg"]), min_only=True, limit=RIM_DEPTH + 0.5)
+        k["near"] = np.flatnonzero(free & (dist <= RIM_DEPTH))
+    tm = np.tan(np.radians(RIM_MARGIN))
+    try: # The support: a.x + b <= 0 inside the hull, a of length 1.
+        HE = ConvexHull(np.vstack([X0[np.unique(k["seg"])] for k in kl] + [_ring(X0, t, apical, T)])).equations
+    except Exception as err: # qhull: too few or flat points
+        raise PipelineError(f"Connect: the support of the Übergang of '{name}' cannot be built ({err}). {tip}") from err
+    sup = np.flatnonzero(free & (X0[:, 2] > T - ZONE) & (_normals(X0, t)[:, 2] < 0.5)) # Wall, band and zone; not the roof.
+    ue = e[free[e[:, 0]] | free[e[:, 1]]]
+    l0 = np.linalg.norm(X0[ue[:, 0]] - X0[ue[:, 1]], axis=1)
+    vol = lambda Y: np.einsum("ij,ij->i", Y[t[:, 0]], np.cross(Y[t[:, 1]], Y[t[:, 2]])).sum() / 6
+    lap, mass = cotan_laplacian(X0, t)
+    plate = (lap.T @ sp.diags(1 / mass) @ lap).tocsr()
+    fixed = np.flatnonzero(~free)
+    Xtp = X0.copy()
+    try:
+        Xtp[fi] = spla.splu(plate[fi][:, fi].tocsc(), relax=1).solve(-(plate[fi][:, fixed] @ X0[fixed]))
+    except RuntimeError as err:
+        raise PipelineError(f"Connect: the smoothing of the Übergang of '{name}' cannot be solved ({err}). {tip}") from err
+    vref = min(vol(X0), vol(Xtp))
+    vcap, vlo = vref * (1 + VOL_HI), vref * (1 - VOL_LO)
+    vtol = lambda v: max(0.0, v - vcap) / vcap - max(0.0, vlo - v) / vcap # Relative distance outside [vlo, vcap].
+
+    def rim(X):
+        """Per valve: the nodes near the rim, their nearest point on the rim and the rim's outward normal in the valve plane"""
+        res = []
+        for k in kl:
+            P0, D = X[k["seg"][:, 0]], X[k["seg"][:, 1]] - X[k["seg"][:, 0]]
+            near = k["near"]
+            q = X[near]
+            u = np.clip(((q[:, None] - P0[None]) * D[None]).sum(2) / (D * D).sum(1)[None], 0, 1)
+            Q = P0[None] + u[..., None] * D[None]
+            j = np.argmin(((q[:, None] - Q) ** 2).sum(2), axis=1)
+            Qj = Q[np.arange(len(q)), j]
+            nu = np.cross(D[j], k["n"])
+            nu /= np.linalg.norm(nu, axis=1)[:, None]
+            res.append((near, Qj, nu * np.sign(((Qj - k["c0"]) * nu).sum(1))[:, None], k["n"]))
+        return res
+
+    def hull(X):
+        """Per support node the side of the hull it is nearest to from inside: a, b"""
+        j = np.argmax(X[sup] @ HE[:, :3].T + HE[:, 3], axis=1)
+        return HE[j, :3], HE[j, 3]
+
+    def energy(xf, ce, rz, Xr, Nr, hz):
+        Y = X.copy()
+        Y[fi] = xf.reshape(-1, 3)
+        th, ua, ub, uc, ud, _, _ = _dihedral(Y, a, b, c, d)
+        neg = np.maximum(0, -th)
+        E = (ce * (A_BEND * th ** 2 + A_CONC * neg ** 2)).sum()
+        g = (ce * (2 * A_BEND * th - 2 * A_CONC * neg))[:, None]
+        Gr = sum(_scatter(n, idx, g * u) for idx, u in ((a, ua), (b, ub), (c, uc), (d, ud)))
+        for near, Q, nu, nn in rz:
+            dv = Y[near] - Q
+            depth = -(dv @ nn)
+            v = np.maximum(0, tm * np.maximum(depth, 0) - (dv * nu).sum(1))
+            E += W_RIM * (v ** 2).sum()
+            Gr[near] += (2 * W_RIM * v)[:, None] * (-tm * (depth > 0)[:, None] * nn[None] - nu)
+        ha, hb = hz
+        v = np.maximum(0, -SUP_TOL - ((Y[sup] * ha).sum(1) + hb))
+        E += W_RIM * (v ** 2).sum()
+        Gr[sup] -= (2 * W_RIM * v)[:, None] * ha
+        dz = Y - X0
+        E += (w_raw * (dz ** 2).sum(1)).sum()
+        Gr += 2 * w_raw[:, None] * dz
+        de = Y[ue[:, 0]] - Y[ue[:, 1]]
+        le = np.linalg.norm(de, axis=1)
+        q = (le - l0) / l0
+        E += MU * (de ** 2).sum() + MU_S * (q ** 2).sum()
+        ge = 2 * MU * de + (2 * MU_S * q / l0 / le)[:, None] * de
+        Gr += _scatter(n, ue[:, 0], ge) - _scatter(n, ue[:, 1], ge)
+        dt = Y[fi] - Xr[fi]
+        dt -= (dt * Nr[fi]).sum(1)[:, None] * Nr[fi]
+        E += MU_T * (dt ** 2).sum()
+        Gr[fi] += 2 * MU_T * dt
+        r = vtol(vol(Y))
+        if r:
+            E += W_VOL * r ** 2
+            Gr += 2 * W_VOL * r / vcap * sum(_scatter(n, t[:, k], np.cross(Y[t[:, (k + 1) % 3]], Y[t[:, (k + 2) % 3]]) / 6)
+                                                  for k in range(3))
+        return E, Gr[fi].ravel()
+
+    fc = (3 * fi[:, None] + np.arange(3)).ravel() # Free coordinates.
+    Lg = sp.coo_matrix((np.ones(len(ue)), (ue[:, 0], ue[:, 1])), shape=(n, n))
+    Lg = sp.diags(np.asarray((Lg + Lg.T).sum(1)).ravel()) - (Lg + Lg.T)
+    H_lin = (2 * MU * sp.kron(Lg, sp.eye(3)) + sp.diags(np.repeat(2 * w_raw, 3))).tocsr()[fc][:, fc] # Membrane and raw data.
+    nf = len(fi)
+    bd_r = np.broadcast_to(3 * np.arange(nf)[:, None, None] + np.arange(3)[None, :, None], (nf, 3, 3)).ravel()
+    bd_c = np.broadcast_to(3 * np.arange(nf)[:, None, None] + np.arange(3)[None, None, :], (nf, 3, 3)).ravel()
+
+    def hessian(xf, ce, rz, Xr, Nr, hz):
+        """Gauss-Newton matrix of the energy without the volume (2 J^T J, over the free coordinates)"""
+        Y = X.copy()
+        Y[fi] = xf.reshape(-1, 3)
+        th, ua, ub, uc, ud, _, _ = _dihedral(Y, a, b, c, d)
+        blocks = [(np.column_stack([a, b, c, d]),
+                   np.sqrt(ce * (A_BEND + A_CONC * (th < 0)))[:, None, None] * np.stack([ua, ub, uc, ud], 1))]
+        for near, Q, nu, nn in rz:
+            dv = Y[near] - Q
+            depth = -(dv @ nn)
+            on = tm * np.maximum(depth, 0) - (dv * nu).sum(1) > 0
+            blocks.append((near[on, None], np.sqrt(W_RIM) * (-tm * (depth[on] > 0)[:, None] * nn[None] - nu[on])[:, None]))
+        ha, hb = hz
+        on = -SUP_TOL - ((Y[sup] * ha).sum(1) + hb) > 0
+        blocks.append((sup[on, None], -np.sqrt(W_RIM) * ha[on][:, None]))
+        de = Y[ue[:, 0]] - Y[ue[:, 1]]
+        u = de * (np.sqrt(MU_S) / l0 / np.linalg.norm(de, axis=1))[:, None]
+        blocks.append((ue, np.stack([u, -u], 1)))
+        rr, cc, vv, r0 = [], [], [], 0
+        for nodes, Jv in blocks:
+            k, m = nodes.shape
+            rr.append(np.repeat(r0 + np.arange(k), 3 * m))
+            cc.append((3 * nodes[:, :, None] + np.arange(3)).ravel())
+            vv.append(Jv.ravel())
+            r0 += k
+        J = sp.csr_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))), shape=(r0, 3 * n))[:, fc]
+        P = np.eye(3)[None] - Nr[fi][:, :, None] * Nr[fi][:, None, :]
+        return 2 * (J.T @ J) + H_lin + sp.csr_matrix((2 * MU_T * P.ravel(), (bd_r, bd_c)), shape=(3 * nf, 3 * nf))
+
+    def solve(x, args):
+        """Gauss-Newton with backtracking until a full step moves no coordinate by more than GN_STEP mm (converged, so the
+        result depends on the frame only, not on how far a fixed number of iterations got)"""
+        E, g = energy(x, *args)
+        for _ in range(GN_IT):
+            try: # relax=1: relaxed supernodes with multithreaded BLAS made single frames 100 times slower.
+                lu = spla.splu(hessian(x, *args).tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0, relax=1,
+                               options=dict(SymmetricMode=True))
+            except RuntimeError as err:
+                raise PipelineError(f"Connect: the smoothing of the Übergang of '{name}' cannot be solved ({err}). {tip}") from err
+            p = -lu.solve(g)
+            Y = X.copy()
+            Y[fi] = x.reshape(-1, 3)
+            if vtol(vol(Y)): # Volume band active: its rank-one Gauss-Newton term by Sherman-Morrison.
+                gv = sum(_scatter(n, t[:, j], np.cross(Y[t[:, (j + 1) % 3]], Y[t[:, (j + 2) % 3]]) / 6) for j in range(3))[fi].ravel()
+                z, cv = lu.solve(gv), 2 * W_VOL / vcap ** 2
+                p -= z * (cv * (gv @ p)) / (1 + cv * (gv @ z))
+            al, slope = 1.0, g @ p
+            while True:
+                En, gn = energy(x + al * p, *args)
+                if En <= E + 1e-4 * al * slope or al < 1e-3:
+                    break
+                al /= 2
+            if En >= E: # No descent left.
+                break
+            x, E, g = x + al * p, En, gn
+            if al == 1 and np.abs(p).max() < GN_STEP:
+                break
+        return x
+
+    ha, hb = hull(X) # Start on the support.
+    X[sup] += np.maximum(0, -SUP_TOL - ((X[sup] * ha).sum(1) + hb))[:, None] * ha
+    for it in range(OUTER):
+        if it: # Even out the triangles, then solve again: the result always comes from a solve.
+            X = tangential_relax(X, t, np.where(zone, (1 - s) ** 2, free.astype(float)), RELAX)
+        _, _, _, _, _, A2, l = _dihedral(X, a, b, c, d)
+        xf = solve(X[fi].ravel(), (3 * l ** 2 / np.maximum(A2, 1e-9), rim(X), X.copy(), _normals(X, t), hull(X)))
+        if not np.isfinite(xf).all():
+            raise PipelineError(f"Connect: the smoothing of the Übergang of '{name}' gives no finite positions. {tip}")
+        X[fi] = xf.reshape(-1, 3)
+    return X
+
+def _half_edges(t, n):
+    """Every edge once as (a, b, c, d): triangles (a, b, c) and (b, a, d); None if the mesh is not closed and consistently oriented"""
+    a, b, c = t.ravel(), t[:, [1, 2, 0]].ravel(), t[:, [2, 0, 1]].ravel()
+    key = np.minimum(a, b).astype(np.int64) * n + np.maximum(a, b)
+    o = np.argsort(key, kind="stable")
+    h1, h2 = o[0::2], o[1::2]
+    if len(o) % 2 or not ((key[h1] == key[h2]).all() and (a[h2] == b[h1]).all()):
+        return None
+    return a[h1], b[h1], c[h1], c[h2]
+
+def _dihedral(X, a, b, c, d):
+    """Signed dihedral angle of every edge (convex > 0 for outward normals), its gradients for a, b, c, d, the summed
+    area of the two triangles and the edge length"""
+    E = X[b] - X[a]
+    N1, N2 = np.cross(E, X[c] - X[a]), np.cross(X[a] - X[b], X[d] - X[b])
+    l = np.linalg.norm(E, axis=1)
+    q1, q2 = (N1 * N1).sum(1), (N2 * N2).sum(1)
+    n1, n2 = N1 / np.sqrt(q1)[:, None], N2 / np.sqrt(q2)[:, None]
+    th = np.arctan2((np.cross(n1, n2) * E).sum(1) / l, (n1 * n2).sum(1))
+    g1, g2 = N1 / q1[:, None], N2 / q2[:, None]
+    proj = lambda P: ((P * E).sum(1) / l)[:, None]
+    ua = -(proj(X[c] - X[b]) * g1 + proj(X[d] - X[b]) * g2)
+    ub = proj(X[c] - X[a]) * g1 + proj(X[d] - X[a]) * g2
+    return th, ua, ub, -l[:, None] * g1, -l[:, None] * g2, (np.sqrt(q1) + np.sqrt(q2)) / 2, l
+
+def _scatter(n, idx, vals):
+    """Sum the rows vals (k, 3) into n rows by the node indices idx"""
+    return np.column_stack([np.bincount(idx, vals[:, j], minlength=n) for j in range(3)])
+
+def _normals(X, t):
+    """Unit node normals, area weighted"""
+    fn = np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]])
+    vn = sum(_scatter(len(X), t[:, k], fn) for k in range(3))
+    return vn / np.maximum(np.linalg.norm(vn, axis=1), 1e-12)[:, None]
+
+def _valves(X, t, valves):
+    """Per valve disc: centre c0, normal n (up) and rim edges seg (edges of the disc with exactly one disc triangle).
+
+    A disc is a connected piece of valve nodes, so AV and MV that share an edge (a very narrow roof) count as one disc.
+    """
+    n = len(X)
+    e = triangle_edges(t)
+    ev = e[valves[e[:, 0]] & valves[e[:, 1]]]
+    lab = connected_components(sp.coo_matrix((np.ones(len(ev)), (ev[:, 0], ev[:, 1])), shape=(n, n)), directed=False)[1]
+    disc_tri = np.repeat(valves[t].all(1), 3)
+    a, b = t.ravel(), t[:, [1, 2, 0]].ravel()
+    out = []
+    for L in np.unique(lab[valves]):
+        m = valves & (lab == L)
+        if m.sum() < 10:
+            continue
+        c0 = X[m].mean(0)
+        nn = np.linalg.svd(X[m] - c0)[2][2]
+        sel = m[a] & m[b]
+        key = np.minimum(a[sel], b[sel]) * n + np.maximum(a[sel], b[sel])
+        uk, inv = np.unique(key, return_inverse=True)
+        rk = uk[np.bincount(inv, disc_tri[sel].astype(int)) == 1]
+        out.append(dict(c0=c0, n=nn if nn[2] > 0 else -nn, seg=np.column_stack([rk // n, rk % n])))
+    return out
+
+def _ring(X0, t, apical, T):
+    """Points where the edges of the raw data cross the height T - ZONE"""
+    e = triangle_edges(t)
+    e = e[apical[e[:, 0]] & apical[e[:, 1]]]
+    z = X0[e, 2] - (T - ZONE)
+    k = (z[:, 0] > 0) != (z[:, 1] > 0)
+    e, z = e[k], z[k]
+    return X0[e[:, 0]] + (z[:, 0] / (z[:, 0] - z[:, 1]))[:, None] * (X0[e[:, 1]] - X0[e[:, 0]])
 
 def triangle_edges(t):
     """Return every edge of the triangles t once, as sorted vertex pairs"""
@@ -1989,12 +2250,6 @@ def cotan_laplacian(X, t):
     mass = sum(np.bincount(t[:, k], area / 3, minlength=n) for k in range(3))
     return (sp.diags(np.asarray(Wm.sum(1)).ravel()) - Wm).tocsr(), mass
 
-def fourier_fit(th, y):
-    """Return the least-squares Fourier series of degree FOURIER_DEGREE through y(th): a smooth periodic function of the angle"""
-    basis = lambda a: np.column_stack([np.ones_like(a)] + [f(k * a) for k in range(1, FOURIER_DEGREE + 1) for f in (np.cos, np.sin)])
-    coef = np.linalg.lstsq(basis(th), y, rcond=None)[0]
-    return lambda a: basis(a) @ coef
-
 def tangential_relax(X, t, w, repeat):
     """Move every node with weight w towards the mean of its neighbours, but only along the surface"""
     e = triangle_edges(t)
@@ -2008,7 +2263,234 @@ def tangential_relax(X, t, w, repeat):
         X = X + (0.5 * w)[:, None] * (dx - (dx * vn).sum(1)[:, None] * vn)
     return X
 
-class MESH_OT_Ventricle_Sort(bpy.types.Operator): 
+# Even triangles after the smoothing: gmsh remeshes the basal region and the Übergang once on the smoothed reference.
+REMESH_TIMEOUT = 120 # s for gmsh; it takes 0.3 to 5 s on the test cases.
+REMESH_SMOOTH = 10 # Smoothing steps of the target size; 10 remove most steps above 1.2 per layer, more change nothing.
+REMESH_SCRIPT = Path(__file__).parent / "remesh_gmsh.py" # gmsh crashes inside Blender, so it runs in its own process.
+SLIDE_ANGLE = 30.0 # deg: nodes of new triangles below this angle in any frame slide; well above the 20 degrees T5 demands.
+SLIDE_PASSES = 3 # Passes over those nodes: one is not enough in a narrow roof between the valves, ten add only 2 degrees there.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) # Windows: the child process opens no console window.
+
+def gmsh_loads():
+    """True if gmsh imports in the Python that remesh_plan starts; it sees other folders than Blender's own Python."""
+    try:
+        return subprocess.run([sys.executable, "-c", "import gmsh"], capture_output=True, timeout=REMESH_TIMEOUT,
+                              creationflags=NO_WINDOW).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def folded_frames(frames):
+    """'name (count)' for every frame with edges outside the valve discs where the surface folds over (90 degrees or more)"""
+    out = []
+    for obj in frames:
+        bm = transfer_data_to_mesh(obj)
+        X, t, valves = frame_arrays(obj, bm)
+        bm.free()
+        a, b, c, d = _half_edges(t, len(X)) # Closed and consistent: check_node_connectivity has passed.
+        disc = valves[a] & valves[b] & (valves[c] | valves[d]) # Next to a triangle of a valve disc the wall angle counts.
+        k = int(((np.abs(_dihedral(X, a, b, c, d)[0]) >= np.pi / 2) & ~disc).sum())
+        if k: out.append(f"{obj.name} ({k})")
+    return out
+
+def remesh_uebergang(context, frames, n_apical):
+    """Give the basal region and the Übergang of every frame even triangles, planned once on the smoothed reference.
+
+    Everything that is neither valve disc nor apical gets new triangles whose size grows evenly from the valve rims to the
+    cut edge. Every new node is a fixed mix of the three nodes of an old triangle, so all frames get the same structure and
+    keep the shape the smoothing built. Return a warning if gmsh fails (the frames then stay as smoothed), else None.
+    """
+    reference = next((o for o in frames if o.name == context.scene.reference_object_name), frames[0]) # Both are smoothed.
+    bm = transfer_data_to_mesh(reference)
+    X, t, valves = frame_arrays(reference, bm)
+    bm.free()
+    free = ~valves & (np.arange(len(X)) >= n_apical)
+    scene = surface_scene(X, t[free[t].any(1)])
+    try:
+        keep, tri, w, faces = remesh_plan(X, t, free, valves, scene)
+    except RuntimeError as err: # The frames are smoothed and closed already, so they stay as they are.
+        return (f"Connect: the triangles of the basal region could not be evened out ({err}). The frames keep the smoothed "
+                f"shape with uneven triangles; check them before a simulation.")
+    world = [np.array([v.co[:] for v in obj.data.vertices]) @ np.array(obj.matrix_world)[:3, :3].T
+             + np.array(obj.matrix_world)[:3, 3] for obj in frames]
+    tri, w = slide_acute_nodes(X, t, free, valves, keep, tri, w, faces, world, scene)
+    for obj in frames: apply_remesh(obj, keep, tri, w, faces)
+    cons_print(f"Connect: basal region and Übergang remeshed, {len(tri)} new nodes and {len(faces)} triangles per frame.")
+    return None
+
+def remesh_target_size(X, t, free, cut_edge, valves):
+    """Target edge length per node of X, t for remeshing the nodes free (no axis).
+
+    At a valve rim node it is the length of its rim edges, at a node of the cut edge the mean length of
+    its raw edges; in between it runs linearly with the distances along the surface to both rims, so it grows by the
+    same factor from layer to layer. That factor stays below 1.2 wherever the surface is high enough; where not, the
+    step is spread evenly over the whole height.
+    """
+    n = len(X)
+    R = free[t].any(1)
+    rim = np.zeros(n, bool)
+    rim[t[R].ravel()] = True
+    rim &= ~free & valves
+    e = triangle_edges(t)
+    eR, count = np.unique(np.sort(np.vstack([t[R][:, [0, 1]], t[R][:, [1, 2]], t[R][:, [2, 0]]]), 1), axis=0, return_counts=True)
+    fixed = np.vstack([e[~(free | valves)[e].any(1)], eR[(count == 1) & valves[eR].all(1)]]) # Raw edges; valve rim edges.
+    L = np.linalg.norm(X[fixed[:, 0]] - X[fixed[:, 1]], axis=1)
+    size = np.bincount(fixed.T.ravel(), np.r_[L, L], n) / np.maximum(np.bincount(fixed.T.ravel(), minlength=n), 1)
+    LR = np.linalg.norm(X[eR[:, 0]] - X[eR[:, 1]], axis=1) # Distances only through the remeshed region (and along its rims).
+    G = sp.coo_matrix((np.r_[LR, LR], (np.r_[eR[:, 0], eR[:, 1]], np.r_[eR[:, 1], eR[:, 0]])), shape=(n, n)).tocsr()
+    dv, _, sv = dijkstra(G, indices=np.flatnonzero(rim), min_only=True, return_predecessors=True)
+    du, _, su = dijkstra(G, indices=np.flatnonzero(cut_edge), min_only=True, return_predecessors=True)
+    if not (np.isfinite(dv[free]).all() and np.isfinite(du[free]).all()):
+        raise RuntimeError("a part of the basal region touches no valve rim or no cut edge")
+    h = size.copy()
+    h[free] = size[sv[free]] + (size[su[free]] - size[sv[free]]) * dv[free] / (dv[free] + du[free])
+    G.data[:] = 1 # Neighbour means even out the jumps where the nearest rim node changes; the rims stay.
+    degree = np.asarray(G.sum(1)).ravel()
+    for _ in range(REMESH_SMOOTH): h[free] = (G @ h)[free] / degree[free]
+    return h
+
+def surface_scene(X, tR):
+    """The triangles tR of X for the search of the closest point (on_surface)"""
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(X.astype(np.float32)), o3d.core.Tensor(tR.astype(np.uint32)))
+    return scene
+
+def remesh_plan(X, t, free, valves, scene):
+    """New triangles for the nodes free of X, t: gmsh in its own process (REMESH_SCRIPT) with remesh_target_size, then
+    each new node as a mix w of the three nodes tri of the old triangle it lies on (scene: surface_scene of the triangles
+    with a free node). Return keep, tri, w, faces as
+    apply_remesh takes them; raise RuntimeError if gmsh fails."""
+    R = free[t].any(1)
+    cut_edge = np.zeros(len(X), bool)
+    cut_edge[t[R].ravel()] = True
+    cut_edge &= ~free & ~valves # The fixed rim that is not a valve.
+    h = remesh_target_size(X, t, free, cut_edge, valves)
+    with tempfile.TemporaryDirectory(prefix="gvr_remesh_", ignore_cleanup_errors=True) as tmp: # Windows: a virus scanner may still hold a file.
+        tmp = Path(tmp)
+        np.savez(tmp / "in.npz", X=X, t=t, free=free, h=h)
+        try:
+            run = subprocess.run([sys.executable, str(REMESH_SCRIPT), str(tmp / "in.npz"), str(tmp / "out.npz")],
+                                 capture_output=True, text=True, timeout=REMESH_TIMEOUT, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError(f"gmsh gave no answer within {REMESH_TIMEOUT} s") from err
+        except OSError as err: # The Python of Blender could not be started.
+            raise RuntimeError(f"gmsh could not be started: {err}") from err
+        if run.returncode != 0: raise RuntimeError("gmsh: " + ((run.stderr.strip().splitlines() or ["no message"])[-1]))
+        with np.load(tmp / "out.npz") as d:
+            keep, P, faces = d["keep"], d["P"], d["faces"]
+    tri, w = on_surface(scene, X, t[R], P)
+    rest = np.searchsorted(keep, t[~R]) # Same orientation as the triangles that stay: no directed edge twice.
+    directed = lambda f: np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    consistent = lambda f: len(np.unique(directed(np.vstack([rest, f])), axis=0)) == 3 * (len(rest) + len(f))
+    if not consistent(faces): faces = faces[:, ::-1]
+    if not consistent(faces): raise RuntimeError("the orientation of the new triangles does not fit")
+    return keep, tri, w, faces
+
+def on_surface(scene, X, tR, P):
+    """For points P: the closest triangle tri of tR (the triangles in scene, on X) and the mix w of its nodes"""
+    tri = tR[scene.compute_closest_points(o3d.core.Tensor(P.astype(np.float32)))["primitive_ids"].numpy().astype(np.int64)]
+    a, b, c = X[tri[:, 0]], X[tri[:, 1]], X[tri[:, 2]]
+    u, v, p = b - a, c - a, P - a
+    uu, uv, vv, pu, pv = (u * u).sum(1), (u * v).sum(1), (v * v).sum(1), (p * u).sum(1), (p * v).sum(1)
+    w1, w2 = (vv * pu - uv * pv) / (uu * vv - uv ** 2), (uu * pv - uv * pu) / (uu * vv - uv ** 2)
+    w = np.clip(np.column_stack([1 - w1 - w2, w1, w2]), 0, None)
+    return tri, w / w.sum(1)[:, None]
+
+def smallest_angle(P):
+    """Smallest corner angle in degrees of triangles P (..., 3, 3)"""
+    a, b = np.roll(P, -1, -2) - P, np.roll(P, -2, -2) - P
+    cos = (a * b).sum(-1) / np.linalg.norm(a, axis=-1) / np.linalg.norm(b, axis=-1)
+    return np.degrees(np.arccos(np.clip(cos, -1, 1))).min(-1)
+
+def slide_acute_nodes(X, t, free, valves, keep, tri, w, faces, world, scene):
+    """Slide the new nodes of acute triangles along the smoothed reference X, t so that the smallest angle of their
+    triangles over all frames grows (no axis). world: the world coordinates of every frame before the remesh; scene:
+    surface_scene of the triangles with a free node.
+
+    Only nodes of triangles below SLIDE_ANGLE in some frame move, also those next to a valve rim, each by a compass search
+    in the tangent plane of the reference, put back onto the old triangles of the remeshed region (new tri, w). So a
+    moved node stays a fixed mix of old nodes, follows each frame on the smoothed surface, and the shape hardly changes.
+    A step is taken only if the smallest angle of the node's triangles over all frames grows and no more of their edges
+    fold (neighbouring triangles facing apart, also against the raw data at the cut; next to a valve disc the wall angle
+    counts instead, as in folded_frames) in any frame. Return tri, w.
+    """
+    R = free[t].any(1)
+    tR = t[R]
+    old, k, tri, w = np.stack(world), len(keep), tri.copy(), w.copy()
+    C = np.concatenate([old[:, keep], (w[None, :, :, None] * old[:, tri]).sum(2)], 1) # Every frame after the remesh.
+    Y = np.vstack([X[keep], (w[:, :, None] * X[tri]).sum(1)]) # The reference after the remesh.
+    def unit(Q):
+        n = np.cross(Q[..., 1, :] - Q[..., 0, :], Q[..., 2, :] - Q[..., 0, :])
+        return n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-12)
+    raw = np.searchsorted(keep, t[~R & ~valves[t].all(1)]) # The raw triangles that stay, numbered as after the remesh.
+    in_faces = np.zeros(C.shape[1], bool)
+    in_faces[faces] = True
+    F = np.vstack([faces, raw[in_faces[raw].sum(1) >= 2]]) # The new triangles, then the raw ones at the cut edge.
+    N = unit(C[:, F])
+    e = np.sort(np.stack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]], 1), 2).reshape(-1, 2) @ [C.shape[1], 1]
+    o = np.argsort(e, kind="stable")
+    twin = np.flatnonzero(e[o[1:]] == e[o[:-1]])
+    across = np.full(len(e), -1)
+    across[o[twin]], across[o[twin + 1]] = o[twin + 1] // 3, o[twin] // 3
+    across = across.reshape(-1, 3)[:len(faces)] # The triangle across each edge of a new one, -1 at a valve disc.
+    # Compass search: 8 directions in the tangent plane, first a quarter of the mean edge length, halved down to 2 %; a
+    # step must gain more than 0.01 degrees (no endless tiny steps); a candidate that lands more than half a step from
+    # its aim on the surface went over a rim or a fold.
+    turn = np.exp(2j * np.pi * np.arange(8) / 8)
+    for _ in range(SLIDE_PASSES):
+        nodes = np.unique(faces[smallest_angle(C[:, faces]).min(0) < SLIDE_ANGLE])
+        for j in nodes[nodes >= k]:
+            i = np.flatnonzero((faces == j).any(1))
+            own, adj = faces[i], across[i]
+            at = (own == j)[None, None, :, :, None]
+            pos = np.searchsorted(i, adj).clip(0, len(i) - 1)
+            moves = (i[pos] == adj)[..., None] # The neighbour across is one of the node's own triangles.
+            def folds(Q): # Per frame and edge of the node's triangles: the two triangles there face apart.
+                n = unit(Q)
+                return ((n[..., :, None, :] * np.where(moves, n[..., pos, :], N[:, adj])).sum(-1) <= 0) & (adj >= 0)
+            Q = C[:, own]
+            best, fold0 = smallest_angle(Q).min(), folds(Q).sum()
+            length = np.linalg.norm(Y[own] - np.roll(Y[own], 1, 1), axis=-1).mean()
+            step = 0.25 * length
+            for _ in range(30): # At most 30 tries per node and pass; most stop after a few halvings.
+                if step < 0.02 * length: break
+                a, b, c = X[tri[j - k]]
+                u = (b - a) / np.linalg.norm(b - a)
+                v = np.cross(np.cross(b - a, c - a), u)
+                cand = Y[j] + step * (turn.real[:, None] * u + turn.imag[:, None] * v / np.linalg.norm(v))
+                ct, cw = on_surface(scene, X, tR, cand)
+                P = (cw[:, None, :, None] * old[:, ct].transpose(1, 0, 2, 3)).sum(2) # (candidates, frames, 3)
+                Qc = np.where(at, P[:, :, None, None, :], Q[None])
+                ok = (np.linalg.norm((cw[:, :, None] * X[ct]).sum(1) - cand, axis=1) < 0.5 * step) \
+                    & (folds(Qc).sum((1, 2, 3)) <= fold0) # Not over a rim or a fold of the reference; no new fold.
+                score = np.where(ok, smallest_angle(Qc).min((1, 2)), -1)
+                m = score.argmax()
+                if score[m] > best + 0.01:
+                    best, tri[j - k], w[j - k], Q, C[:, j] = score[m], ct[m], cw[m], Qc[m], P[m]
+                    Y[j], N[:, i], fold0 = cw[m] @ X[ct[m]], unit(Qc[m]), folds(Qc[m]).sum()
+                else: step /= 2
+    return tri, w
+
+def apply_remesh(obj, keep, tri, w, faces):
+    """Replace the basal region and the Übergang of a frame: keep the nodes keep, add per new node the mix w of the nodes
+    tri, add the triangles faces (indices into keep, then the new nodes). The nodes end in that order."""
+    bm = transfer_data_to_mesh(obj)
+    bm.verts.ensure_lookup_table()
+    co = np.array([v.co[:] for v in bm.verts]) # Local coordinates: a mix of nodes is the same in any frame of reference.
+    new = (w[:, :, None] * co[tri]).sum(1)
+    stay = np.zeros(len(co), bool)
+    stay[keep] = True
+    verts = [bm.verts[i] for i in keep]
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not stay[v.index]], context='VERTS') # Also their triangles.
+    verts += [bm.verts.new(p) for p in new]
+    for f in faces: bm.faces.new([verts[i] for i in f])
+    bmesh.ops.delete(bm, geom=[e for e in bm.edges if not e.link_faces], context='EDGES') # Old edges between two kept nodes.
+    for i, v in enumerate(verts): v.index = i
+    bm.verts.sort(key=lambda v: v.index) # Blender puts new nodes where deleted ones were; this restores keep, then new.
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+
+class MESH_OT_Ventricle_Sort(bpy.types.Operator):
     """Sort ventricles by volume starting with ESV"""
     bl_idname = 'heart.sort_ventricles'
     bl_label = 'Sort ventricles by volume starting with ESV.'
@@ -2253,9 +2735,10 @@ class MESH_OT_Quick_Recon(bpy.types.Operator):
         # guard below still needs to compare all frames against each other.
         ventricle_names = [obj.name for obj in find_ventricle_objects(context.selected_objects)]
         remove_multiple_basal_region(context) # Remove old basal region.
+        notes = []
         try:
             if not mesh_create_basal(context): return{'CANCELLED'}# Operations to create basal region of the ventricle containing valve orifices.
-            if not mesh_connect_apical_and_basal(context): return {'CANCELLED'} # Connect apical regions with corresponding bassal regions.
+            if not mesh_connect_apical_and_basal(context, notes): return {'CANCELLED'} # Connect apical regions with corresponding bassal regions.
         except PipelineError as err: return report_error(self, err)
         add_vessels_and_valves(context) # Add surrounding objects including aorta, atrium and valves.
         ventricles = [bpy.data.objects[name] for name in ventricle_names if name in bpy.data.objects]
@@ -2265,7 +2748,8 @@ class MESH_OT_Quick_Recon(bpy.types.Operator):
             self.report({'ERROR'}, error)
             return {'CANCELLED'}
         report_valve_areas(self, context, ventricles) # Warn only if the built valve areas differ from 'Calculate valve sizes'.
-        return{'FINISHED'} 
+        for note in notes: self.report({'WARNING'}, note) # Last, so the status bar shows it.
+        return{'FINISHED'}
 
 def cleanup_basal_region(context):
     """Remove basal regions as part of the reconstruction pipeline cleanup"""
