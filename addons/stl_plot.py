@@ -437,6 +437,8 @@ def summarize_volume_diff(vol_processed_ml, vol_raw_ml, t_frames, frame_ids):
     so both the file-based comparison (derive_ed_es_from_volume_curve) and the in-Blender
     console report (compute_frame_volume_diff) compute the numbers the exact same way.
     Denominator is the raw volume, so diff_pct > 0 means the processed mesh OVER-estimates.
+    Stroke volume (largest minus smallest frame volume) and ejection fraction come from the
+    frames, not from the interpolated curve.
     """
     vol_processed_ml = np.asarray(vol_processed_ml, dtype=float)
     vol_raw_ml = np.asarray(vol_raw_ml, dtype=float)
@@ -447,6 +449,8 @@ def summarize_volume_diff(vol_processed_ml, vol_raw_ml, t_frames, frame_ids):
     i_min = int(np.argmin(diff_pct))
     i_max = int(np.argmax(diff_pct))
     i_absmax = int(np.argmax(np.abs(diff_pct)))
+    sv_processed = np.ptp(vol_processed_ml)
+    sv_raw = np.ptp(vol_raw_ml)
     return {
         "frame_ids": frame_ids,
         "time_ms": t_frames,
@@ -457,6 +461,10 @@ def summarize_volume_diff(vol_processed_ml, vol_raw_ml, t_frames, frame_ids):
         "max_pct": float(diff_pct[i_max]), "max_frame": frame_ids[i_max], "max_time_ms": float(t_frames[i_max]),
         "absmax_pct": float(abs(diff_pct[i_absmax])), "absmax_frame": frame_ids[i_absmax],
         "absmean_pct": float(np.mean(np.abs(diff_pct))),
+        "sv_processed_ml": float(sv_processed), "sv_raw_ml": float(sv_raw),
+        "sv_diff_pct": float((sv_processed - sv_raw) / sv_raw * 100.0),
+        "ef_processed_pct": float(sv_processed / np.max(vol_processed_ml) * 100.0),
+        "ef_raw_pct": float(sv_raw / np.max(vol_raw_ml) * 100.0),
     }
 
 def format_volume_diff_lines(d):
@@ -468,6 +476,8 @@ def format_volume_diff_lines(d):
         f"  max diff = {d['max_pct']:+.2f} %  at frame {d['max_frame']} (t = {d['max_time_ms']:.1f} ms)",
         f"  max |diff| = {d['absmax_pct']:.2f} %  at frame {d['absmax_frame']};  "
         f"mean |diff| = {d['absmean_pct']:.2f} %",
+        f"  stroke volume: processed {d['sv_processed_ml']:.2f} mL vs. raw {d['sv_raw_ml']:.2f} mL "
+        f"= {d['sv_diff_pct']:+.1f} %;  ejection fraction {d['ef_processed_pct']:.1f} % vs. {d['ef_raw_pct']:.1f} %",
     ]
 
 def compute_frame_volume_diff(input_path, plot_input_dir, plot_input_dirbase):
@@ -744,10 +754,15 @@ def derive_ed_es_from_volume_curve(input_path="",plot_input_dir="", plot_input_d
     # For visualization, add a wrap-around point at t=RR to show periodic closure.
     t_frames_plot = np.concatenate([t_frames, [rr_ms]])
     vol_frames_plot = np.concatenate([vol_ml, [vol_ml[0]]])
-    plt.plot(t_frames_plot, vol_frames_plot, marker="o", linewidth=1.0, label="Original STL frames")
+    label_frames = "Original STL frames"
+    if plot_input_dirbase != "":
+        label_frames += (f"\nSV {vol_diff['sv_processed_ml']:.2f} mL ({vol_diff['sv_diff_pct']:+.1f} %), "
+                         f"EF {vol_diff['ef_processed_pct']:.1f} %")
+    plt.plot(t_frames_plot, vol_frames_plot, marker="o", linewidth=1.0, label=label_frames)
     if plot_input_dirbase != "":
         vol_frames_plotbase = np.concatenate([vol_ml_base, [vol_ml_base[0]]])
-        plt.plot(t_frames_plot, vol_frames_plotbase, marker="o", linewidth=1.0, label="Raw frames")
+        plt.plot(t_frames_plot, vol_frames_plotbase, marker="o", linewidth=1.0,
+                 label=f"Raw frames\nSV {vol_diff['sv_raw_ml']:.2f} mL, EF {vol_diff['ef_raw_pct']:.1f} %")
 
     plt.xlabel("Time in ms")
     plt.ylabel("LV volume in mL")
@@ -789,6 +804,7 @@ def derive_ed_es_from_volume_curve(input_path="",plot_input_dir="", plot_input_d
             "diff_max_pct": vol_diff["max_pct"],
             "diff_absmax_pct": vol_diff["absmax_pct"],
             "diff_absmean_pct": vol_diff["absmean_pct"],
+            "sv_diff_pct": vol_diff["sv_diff_pct"],
         })
 
     return ed_ms, es_ms, diag, fig
