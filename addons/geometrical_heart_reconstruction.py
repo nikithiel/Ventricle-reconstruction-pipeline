@@ -1493,17 +1493,22 @@ def combine_with_band(context, basal, reference, frames):
         obj.select_set(False)
         obj.hide_set(True)
     reference.select_set(False)
+    wm = context.window_manager
+    wm.progress_begin(0, len(frames) + 1) # Blender does not respond meanwhile; the mouse pointer counts up to 9999.
     try:
         band = build_band(reference, prepare_geometry_for_bridging(reference, basal))
         bpy.data.objects.remove(reference, do_unlink=True)
         for k, obj in enumerate(frames, 1):
-            cons_print(f"Connect: smoothing the Übergang of '{obj.name}' ({k} of {len(frames)})...") # Blender does not respond meanwhile.
+            wm.progress_update(k - 1)
+            cons_print(f"Connect: smoothing the Übergang of '{obj.name}' ({k} of {len(frames)})...")
             n_apical = prepare_geometry_for_bridging(obj, basal)
             apply_band(obj, band)
             smooth_uebergang(context, obj, n_apical)
             obj.hide_set(True)
+        wm.progress_update(len(frames))
         return remesh_uebergang(context, frames, n_apical)
     finally:
+        wm.progress_end()
         for obj in frames: obj.hide_set(False)
 
 # A new node of the band: the point at weight cut_w between the nodes cut_a and cut_b of the edge loop at the cut, the

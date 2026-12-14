@@ -18,9 +18,12 @@ Video walking through installation: https://www.youtube.com/watch?v=cKEKuLW4oYE
 - Install Python Packages open3D and numba in console (using virtual environment recommended)
 ```bash
 py -3.12 -m venv .venv-blender
+.venv-blender\Scripts\Activate.ps1
 python.exe -m pip install -U pip wheel setuptools
 pip install open3d numba scipy gmsh
 ```
+To add a package to an existing environment later, for example gmsh, activate it again with
+`.venv-blender\Scripts\Activate.ps1` and run `pip install gmsh`.
 ## Running Blender with Python environment variables
 Windows: Run Powershell or any other terminal \
 Go to the directory of Blender and run it with Python system environment
@@ -29,6 +32,9 @@ cd <BLENDERPATH>
 ./blender.exe --python-use-system-env
 ```
 ## Installation of scipy numba in Blender Python console
+This way needs write access to the folder of Blender. If Blender is installed under `C:\Program Files`, pip stops with
+"Permission denied"; then install the packages into the virtual environment as above instead.
+
 After opening Blender 3.1 using Powershell load the blend-file provided in the repository. It contains objects used in the addon.
 Open the integrated Blender Python console.
 ```bash
@@ -44,7 +50,6 @@ subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 
 subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 'pandas'])
 subprocess.call([sys.exec_prefix + '\\bin\\python.exe', '-m', 'pip', 'install', 'gmsh'])
 ```
-Connect needs gmsh in approaches 3 and 4 to even out the triangles of the basal region; restart Blender after installing it.
 If pip is missing (Output 0 in Blender Python console):
 ```bash
 import ensurepip
@@ -59,11 +64,36 @@ main(args=['install','trimesh'])
 main(args=['install','pandas'])
 main(args=['install','gmsh'])
 ```
+## Check that Connect finds gmsh
+Connect needs gmsh in approaches 3 and 4 to even out the triangles of the basal region. It runs gmsh in a separate
+Python process, because loading gmsh inside Blender can crash Blender; so do not enter `import gmsh` in the Blender
+Python console. After installing gmsh, restart Blender and enter instead:
+```bash
+import sys, subprocess
+subprocess.call([sys.executable, '-c', 'import gmsh; print(gmsh.__version__)'])
+```
+The console shows 0, and the System Console (Window → Toggle System Console) shows the version of gmsh.
 ## Installation of Blender case with addons
 In Blender go to Edit→Preferences→Add-ons:
 - Search *LoopTools* → check *Mesh: LoopTools* → Save Preferences.
 - Install stl_plot.py, valve_geometry.py, calculate_valve_diameters.py, session_log.py, load_settings.py, remesh_gmsh.py, _volume_compare_subprocess.py and then geometrical_heart_reconstruction.py (**in this order**) from the `addons` folder of the repository → search *Geometrical heart* → check *Add Mesh: Geometrical heart reconstruction*
 - Open the GVR-Pipeline.blend scene from the repository → after that a new category should appear on the right side of the 3D Viewport called 'GVR-Pipeline'. Clicking it will open panels containing buttons, etc. used for the pipeline.
+
+Instead of installing the files, Blender can also read the add-ons directly from the repository. Then a restart of
+Blender is enough after the repository has changed:
+- Edit → Preferences → File Paths → Scripts: choose the folder of the repository (the folder that contains `addons`)
+  → Save Preferences → restart Blender.
+- Search *Geometrical heart* → check *Add Mesh: Geometrical heart reconstruction*. Its helper files are found in
+  `addons` as well, nothing else needs to be installed. *Install…* now refuses files from the repository, because
+  they are already in the search path of Blender.
+- Remove copies installed earlier with *Install…* from `%APPDATA%\Blender Foundation\Blender\3.1\scripts\addons`.
+  Otherwise Blender finds the add-on twice and uses the copy, which does not follow the repository.
+- To check, enter in the Blender Python console:
+  ```bash
+  import geometrical_heart_reconstruction as g; print(g.__file__)
+  print(bpy.context.preferences.filepaths.script_directory)
+  ```
+  Both lines show the folder of the repository.
 ## Merge imperm into res
 The porous valve zones used to have three parts: *perm*, *res* and *imperm* (the outer band at the annulus). *imperm* is now part of *res*: the CFD lets the flow pass the whole valve disc, and *Calculate valve sizes* scales that disc to the fitted area. A `GVR-Pipeline.blend` from before this change still holds the templates `A3_*_imperm`, `A4_*_imperm` and `A5_AV_imperm`, and the pipeline stops with an error until they are merged. Do this once:
 1. Close Blender and copy the .blend to a place outside the repository as a backup.
@@ -191,7 +221,7 @@ Every step triangulates the geometry it creates, so all reconstructed objects (v
     \
     **Approaches 3 and 4:** Every frame keeps its upper apical edge loop as it is, so it is not doubled. The lower edge loop of the basal region is the thinned one from 'Create basal region'. A band of triangles, the Übergang, fills the gap between the two loops; no Looptools bridge is used. The band is planned once on the reference ventricle: rows and loops with about the edge length of the basal region, matched by the angle around the long axis of the ventricle. Every new node is a fixed mix of nodes of both edge loops, so all frames get the same nodes and triangles.\
     \
-    Then the Übergang is smoothed in every frame. The basal region except the valve discs, the band and the apical wall down to about 10 mm below the cut may move; on the apical wall the movement fades out downwards, so the data from the imaging stays as it is further down. The smoothing looks for the smoothest wall: no bumps or dents, the wall runs down from the edge of each valve instead of running in under it, and it does not narrow under a valve that sits further out than the wall below. Each frame is computed until its shape no longer changes, so the basal region follows the heart cycle calmly instead of moving in and out several times. The volume of each frame stays about the same, and the valve discs do not change. Finally the whole ventricle except the valve discs is relaxed with the volume preserving Taubin pass. This smoothing takes a few seconds per frame, up to about half a minute for a fine frame; Blender does not respond meanwhile, the System Console shows the progress.\
+    Then the Übergang is smoothed in every frame. The basal region except the valve discs, the band and the apical wall down to about 10 mm below the cut may move; on the apical wall the movement fades out downwards, so the data from the imaging stays as it is further down. The smoothing looks for the smoothest wall: no bumps or dents, the wall runs down from the edge of each valve instead of running in under it, and it does not narrow under a valve that sits further out than the wall below. Each frame is computed until its shape no longer changes, so the basal region follows the heart cycle calmly instead of moving in and out several times. The volume of each frame stays about the same, and the valve discs do not change. Finally the whole ventricle except the valve discs is relaxed with the volume preserving Taubin pass. This smoothing takes a few seconds per frame, up to about half a minute for a fine frame; Blender does not respond meanwhile; the mouse pointer shows a counter up to 9999, the System Console the frame being smoothed.\
     \
     After the smoothing the basal region and the Übergang get new, even triangles, planned once on the reference ventricle with the package gmsh: their size grows evenly from the small triangles at the valve rims to the triangles of the imaging data at the cut, and the corners of narrow triangles are widened along the smoothed surface. The valve discs and the apical part below the cut keep their nodes, the shape stays as smoothed, and all frames get the same nodes and triangles. If gmsh fails, Connect keeps the smoothed frames with their uneven triangles and shows a warning. At the end Connect also warns if the surface of a frame folds over, for example with the aortic valve far outside the cut edge; such a mesh can intersect itself, so check it before a simulation.\
     \
