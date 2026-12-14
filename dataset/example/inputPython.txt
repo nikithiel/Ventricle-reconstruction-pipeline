@@ -12,3 +12,11 @@ d_av_true 0.02
 # Notes:
 # - STL mesh units are mm (program converts mm^3 -> m^3 via /1e9)
 # - Doppler velocities are cm/s (program converts to m/s via /100)
+
+# Volume comparison: the 12 frames of one heart cycle (70 beats per minute)
+numberFrames 12
+startFrameID 0
+endFrameID 11
+numberInterm 10
+RRDurationInMS 857.142857
+autoEdEsFromVolume 1

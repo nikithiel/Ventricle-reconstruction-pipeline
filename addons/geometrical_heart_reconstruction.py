@@ -47,7 +47,7 @@ except ImportError: # shortcut: without it BLAS keeps all threads and single fra
 from pathlib import Path
 
 
-from stl_plot import derive_ed_es_from_volume_curve, parseRunTimeVariables_unique, _connectivity_errors, compute_frame_volume_diff, format_volume_diff_lines
+from stl_plot import derive_ed_es_from_volume_curve, parseRunTimeVariables_unique, _connectivity_errors, compute_frame_volume_diff, format_volume_diff_lines, _read_input_kv
 from calculate_valve_diameters import main_calc_diameter, ValveInputError
 from valve_geometry import run_valve_area_check, template_shapes, mv_stretch, av_stretch, ratio_in_band, BAND_TEXT, TemplateError
 import load_settings
@@ -3732,19 +3732,18 @@ def resolve_raw_and_settings_paths(scene):
         rotated/             = raw data, created by 'Translate and rotate'
       <Import folder>/..     = case folder, holds inputPython.txt (one level above)
 
-    Returns a dict (inputsetting, rotated_dir) on success, or None after printing a
-    user-facing warning if a required input is missing.
+    Returns a dict (inputsetting, rotated_dir); raises PipelineError with a user-facing
+    message if a required input is missing.
     """
     import_dir = bpy.path.abspath((scene.ventricle_import_dir or "").strip())
 
     # (1) Raw data: <import>/rotated
     rotated_dir = os.path.join(import_dir, "rotated")
     if not os.path.isdir(rotated_dir):
-        cons_print(
+        raise PipelineError(
             f"Volume comparison: no 'rotated' folder found in the import folder "
             f"('{rotated_dir}'). Create it first with 'Translate and rotate'."
         )
-        return None
 
     # (2) Settings: inputPython.txt in the import folder or one level above it (case folder)
     inputsetting = None
@@ -3756,11 +3755,18 @@ def resolve_raw_and_settings_paths(scene):
             inputsetting = cand
             break
     if inputsetting is None:
-        cons_print(
+        raise PipelineError(
             f"Volume comparison: 'inputPython.txt' not found in the import folder "
             f"('{import_dir}') or one level above it."
         )
-        return None
+    # The comparison needs these; parseRunTimeVariables_unique would silently fall back to defaults.
+    params = _read_input_kv(inputsetting)
+    missing = [k for k in ("numberFrames", "RRDurationInMS") if k not in params]
+    if (float(params.get("autoEdEsFromVolume", 0)) != 1
+            and not {"EndDiastoleInMS", "EndSystoleInMS"} <= params.keys()):
+        missing.append("autoEdEsFromVolume 1 (or EndDiastoleInMS and EndSystoleInMS)")
+    if missing:
+        raise PipelineError(f"Volume comparison: '{inputsetting}' is missing {', '.join(missing)}. Add them to this file.")
 
     # Raw-side connectivity pre-check: derive validates <rotated>/Connectivity at runtime and
     # raises. In the subprocess path that raise is only visible in the log, so surface it here.
@@ -3768,12 +3774,11 @@ def resolve_raw_and_settings_paths(scene):
     base_conn_errors = _connectivity_errors(
         os.path.join(rotated_dir, "Connectivity"), sFrameID, eFrameID)
     if base_conn_errors:
-        cons_print(
+        raise PipelineError(
             "Volume comparison: connectivity check of the raw 'rotated' folder failed:\n"
             + "\n".join("- " + e for e in base_conn_errors)
             + "\nRun 'Translate and rotate' first."
         )
-        return None
 
     return {
         "inputsetting": inputsetting,
@@ -3785,12 +3790,10 @@ def resolve_volume_comparison_paths(scene):
 
     Extends resolve_raw_and_settings_paths with the 'Processed geometries' folder
     (<Processed geometries> = reconstructed geometries / ventricle_export_dir; may live anywhere).
-    Returns a dict (inputsetting, plot_input_dir, rotated_dir, interpolMethod) on success,
-    or None after printing a user-facing warning if a required input is missing.
+    Returns a dict (inputsetting, plot_input_dir, rotated_dir, interpolMethod); raises
+    PipelineError with a user-facing message if a required input is missing.
     """
     base = resolve_raw_and_settings_paths(scene)
-    if base is None:
-        return None
     inputsetting = base["inputsetting"]
     rotated_dir = base["rotated_dir"]
 
@@ -3800,12 +3803,11 @@ def resolve_volume_comparison_paths(scene):
         processed_raw = (scene.ventricle_export_dir or "").strip()
     plot_input_dir = bpy.path.abspath(processed_raw)
     if not os.path.isdir(plot_input_dir):
-        cons_print(
+        raise PipelineError(
             f"Volume comparison: processed-geometries folder not found ('{plot_input_dir}'). "
             f"Set 'Processed geometries' or the 'Export folder', and export the reconstructed "
             f"ventricle first."
         )
-        return None
 
     # Runtime settings (frame range + interpolation method)
     (_, _, sFrameID, eFrameID, numFrame, _, interpolMethod) = parseRunTimeVariables_unique(inputsetting)
@@ -3813,12 +3815,11 @@ def resolve_volume_comparison_paths(scene):
     # (3b) Connectivity-only pre-check of the processed-geometries folder
     conn_errors = _connectivity_errors(os.path.join(plot_input_dir, "Connectivity"), sFrameID, eFrameID)
     if conn_errors:
-        cons_print(
+        raise PipelineError(
             "Volume comparison: connectivity check of the processed-geometries folder failed:\n"
             + "\n".join("- " + e for e in conn_errors)
             + "\nExport the reconstructed ventricle first."
         )
-        return None
 
     return {
         "inputsetting": inputsetting,
@@ -3939,9 +3940,8 @@ class MESH_OT_plot_STL(bpy.types.Operator):
         if scene.live_compare:
             # Live mode: build a throwaway Connectivity folder from the current selection
             # (not yet exported) and feed that to the same file-based comparison path.
-            base = resolve_raw_and_settings_paths(scene)
-            if base is None:
-                return {'CANCELLED'}
+            try: base = resolve_raw_and_settings_paths(scene)
+            except PipelineError as err: return report_error(self, err)
             if context.mode != 'OBJECT':
                 cons_print("Live comparison: please switch to Object Mode first.")
                 return {'CANCELLED'}
@@ -4005,9 +4005,8 @@ class MESH_OT_plot_STL(bpy.types.Operator):
             rotated_dir = base["rotated_dir"]
             save_flag = True
         else:
-            paths = resolve_volume_comparison_paths(scene)
-            if paths is None:
-                return {'CANCELLED'}
+            try: paths = resolve_volume_comparison_paths(scene)
+            except PipelineError as err: return report_error(self, err)
             inputsetting = paths["inputsetting"]
             plot_input_dir = paths["plot_input_dir"]
             rotated_dir = paths["rotated_dir"]
@@ -4078,9 +4077,8 @@ class MESH_OT_save_plot_STL(bpy.types.Operator):
                 "to save a processed-geometries comparison."
             )
             return {'CANCELLED'}
-        paths = resolve_volume_comparison_paths(context.scene)
-        if paths is None:
-            return {'CANCELLED'}
+        try: paths = resolve_volume_comparison_paths(context.scene)
+        except PipelineError as err: return report_error(self, err)
 
         out_dir = os.path.join(paths["plot_input_dir"], "volume_comparison")
         os.makedirs(out_dir, exist_ok=True)

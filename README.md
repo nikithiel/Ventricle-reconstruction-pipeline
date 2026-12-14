@@ -335,7 +335,7 @@ Tick **Live comparison** to compare the ventricles **currently in your scene** a
 - **Outputs** go to a fresh folder under Blender's temp directory (`gvr_live_compare_<id>/`), holding `Connectivity/` and the same `volume_comparison/` PNG + CSVs that *Save* produces. The exact path is printed to the System Console.
 - **Delete temp after showing:** when ticked, that temp folder is removed as soon as the plot has been prepared (the plot window itself is unaffected); when unticked it is kept until Blender exits.
 
-If a required input is missing (no `rotated/`, no `inputPython.txt`, or no valid *Processed geometries* folder), a clear warning is printed to the Blender **System Console** (`Window → Toggle System Console`) and nothing is plotted.
+If a required input is missing (no `rotated/`, no `inputPython.txt`, an `inputPython.txt` without the number of frames, the RR duration or the ED/ES setting, or no valid *Processed geometries* folder), a clear message appears in Blender's status bar and in the **System Console** (`Window → Toggle System Console`) and nothing is plotted.
 
 **Case folder structure**\
 A typical case is organised as shown below; the entries relevant to this panel are annotated. The *Processed geometries* / *Export folder* does **not** have to live inside the case folder — it can be anywhere; this is just a common layout.
