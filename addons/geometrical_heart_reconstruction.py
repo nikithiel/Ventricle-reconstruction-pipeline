@@ -76,6 +76,9 @@ def cons_print(data):
 class PipelineError(Exception):
     """A pipeline step cannot build a clean mesh. The message names the step, the object, what does not fit and what to try."""
 
+class ExitScript(Exception):
+    cons_print(f"Script exited for debugging")
+    pass
 RETRY_TIP = "Try another 'Threshold for basal region removal' or other valve positions."
 
 def report_error(operator, err):
@@ -778,7 +781,7 @@ class MESH_OT_create_valve_orifice(bpy.types.Operator):
 def create_valve_orifice(context, valve_mode): 
     """Create orifice in the geometry, where valve interface nodes will be inserted later"""
     # Dissolve vertices inside of a given area-object placed around the valve vertices.
-    select_valve_vertices(context, valve_mode) 
+    select_valve_vertices(context, valve_mode)
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.dissolve_verts()
     bpy.ops.object.mode_set(mode='OBJECT')
@@ -821,7 +824,12 @@ def select_valve_vertices(context, valve_mode):
     elif valve_mode == "Aortic": valve_area = copy_object(f'A{context.scene.approach}_AV_Hull', 'Valve_area')
     else: return False
     # Rescale, translate and rotate valve area.
-    scale_rotate_translate_object(context, valve_area, valve_mode, ratio=1.025) 
+    scale_rotate_translate_object(context, valve_area, valve_mode, ratio=1.025)
+    
+    #TESTING by massively scaling the z coordinate of the valve object to make sure there are no volumes left out. If any bug comes up during selection, this is probably the issue
+    for v in valve_area.data.vertices:
+        v.co.z *= 100
+        
     # Select all vertices in the valve area object.
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action="DESELECT")
@@ -1002,34 +1010,6 @@ class MESH_OT_create_basal(bpy.types.Operator):
         except PipelineError as err: return report_error(self, err)
         return{'FINISHED'} 
 
-"""def mesh_create_basal(context, selected_objects):
-    if len(selected_objects) == 1:
-        #bpy.types.Scene.reference_object_name = selected_objects[0].name
-        context.scene.reference_object_name = selected_objects[0].name
-    else:
-        cons_print(f"Currently does not work :(")
-        return False
-    #reference_copy = copy_object(bpy.types.Scene.reference_object_name, 'basal_region')
-    reference_copy = copy_object(selected_objects[0].name, 'basal_region')
-    # Deselect objects.
-    for obj in selected_objects: obj.select_set(False)
-    # Operations to create basal region of the ventricle.
-    basal_regions = create_basal_region_for_object(context, reference_copy)
-    if not basal_regions: 
-        cons_print(f"Error during the creation of the basal regions.")
-        return False # If an error ocurred during creation of basal region, dont continue.
-    # Cleanup.
-    # Reselect objects to state previous to this operation and deselect (and hide for performance) created objects.
-    for obj in selected_objects: obj.select_set(True)
-    for basal in basal_regions:  
-        basal.select_set(False)
-        basal.hide_set(True)
-    # Remove old basal region objects.
-    if context.scene.approach == 5: bpy.data.objects.remove(bpy.data.objects["basal_ref"], do_unlink=True)
-    bpy.data.objects.remove(bpy.data.objects["basal_region"], do_unlink=True)
-    bpy.data.objects.remove(bpy.data.objects["basal_region_poisson"], do_unlink=True)
-    return basal_regions"""
-
 def mesh_create_basal(context):
     """Create basal region"""
     cons_print("Create basal regions for selected ventricles...")
@@ -1040,6 +1020,7 @@ def mesh_create_basal(context):
     selected_objects = context.selected_objects
     # Find object with mean volume and create a copy of it as a reference object to create the reference basal region from.
     reference_copy = copy_object(context.scene.reference_object_name, 'basal_region')
+    cons_print(f"Debug 1 is {context.scene.reference_object_name}")
     # Deselect objects.
     for obj in selected_objects: obj.select_set(False)
     # Operations to create basal region of the ventricle.
@@ -1118,7 +1099,7 @@ def create_basal_region_for_object(context, reference_copy):
     remove_apical_region(context, poisson_basal)
     # Remove nodes in valve areas, insert of interface nodes and smooth the basal region.
     create_valve_orifice(context, "Aortic")
-    create_valve_orifice(context, "Mitral")
+    create_valve_orifice(context, "Mitral") 
     basal_regions = insert_valves_into_basal(context, poisson_basal) # Create exact inputs for the valve boundaries and connect it with the remaining basal region.
     for basal in basal_regions: basal.select_set(False)
     for basal in basal_regions: smooth_basal_region(context, basal, voxel_size) # Smooth basal region nodes excluding valves and lower edge loop.
@@ -1211,17 +1192,18 @@ def insert_valves_into_basal(context, poisson_basal):
         deselect_object_vertices(curr_basal)
         bpy.ops.object.mode_set(mode='EDIT')
         # Connect basal region to valve.
-        edges_reference = connect_valve_orifice_reference(context, "Mitral", valve_index = 1) 
+        edges_reference = connect_valve_orifice_reference(context ,"Mitral", valve_index = 1) 
+        #raise ExitScript
         for i in range(5): # Use reference connection for the other basal regions.
             # Copy basal region and prepare it for mitral valve insertion.
             bpy.ops.object.mode_set(mode='OBJECT')
-            curr_basal = copy_object(poisson_basal.name, f"basal_{i}")
+            curr_basal =  copy_object(poisson_basal.name, f"basal_{i}")
             curr_basal.select_set(True) 
             bpy.context.view_layer.objects.active = curr_basal
             deselect_object_vertices(curr_basal)
             bpy.ops.object.mode_set(mode='EDIT')
             # Connect basal region to valve.
-            connect_valve_orifice_from_reference(context, "Mitral", valve_index = i, edges_reference = edges_reference) 
+            connect_valve_orifice_from_reference(context,"Mitral", valve_index = i, edges_reference = edges_reference) 
             basal_regions.append(curr_basal)
     else: return False
     return basal_regions
@@ -1251,8 +1233,10 @@ def connect_valve_orifice_reference(context, valve_mode, valve_index):
     bm = bmesh.from_edit_mesh(me)
     bm.select_flush_mode()
     bmesh.update_edit_mesh(me)
-
+    
     bpy.ops.mesh.bridge_edge_loops(type='CLOSED')
+    
+    #bridge_uneven_edge_loop(obj) 
     
     selected_edges_after_indices, selected_edges_after_verts = get_selected_edges(obj)
     # Change to object mode 
@@ -1270,12 +1254,123 @@ def connect_valve_orifice_reference(context, valve_mode, valve_index):
     obj.select_set(False)
     return new_edges_vert_indices
 
+def bridge_uneven_edge_loop(obj):
+    # Manual bridging for 2 edge loops with uneven vertex count
+    # Uses the position of the lowest vertex index of the loop with the lowest vertex count
+    obj = bpy.context.active_object
+    mv_boundary = obj.vertex_groups["MV_Boundary"]
+    mitral_orifice = obj.vertex_groups["Mitral_orifice"]
+    
+    orifice_verts = []
+    boundary_verts = []
+    
+    for v in obj.data.vertices:
+        try:
+            weight = mitral_orifice.weight(v.index)
+            orifice_verts.append(v)
+        except RuntimeError:
+            pass
+        
+    for v in obj.data.vertices:
+        try:
+            weight = mv_boundary.weight(v.index)
+            boundary_verts.append(v)
+        except RuntimeError:
+            pass
+    
+    number_of_connections = int(len(boundary_verts) / len(orifice_verts))
+    
+    # First order the vertices by order of connectivity
+    ordered_orifice = order_loop(obj, orifice_verts)
+    ordered_boundary = order_loop(obj, boundary_verts)
+    
+    pair0 =find_loop_vertex_pair(obj, ordered_orifice, ordered_boundary)
+    pair1 = find_loop_vertex_pair(obj, ordered_orifice, ordered_boundary, idx=1)
+    
+    # Check if boundary loop is going in the opposite direction, the actual absolute direction does not matter as long as both loops match
+    if ordered_boundary.index(pair0[1]) > ordered_boundary.index(pair1[1]): # This means the order goes in the opposite direction
+        ordered_boundary = ordered_boundray.reverse()
+    
+    loop1 = min(ordered_boundary, ordered_orifice, key=len)
+    loop2 = max(ordered_boundary, ordered_orifice, key=len)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    # Pairing
+    for i in range(len(loop1)):
+        for j in range(number_of_connections):
+            id2 = i * number_of_connections + j
+            if id2 < len(loop2):
+                #bm.edges.new((loop1[i], loop2[id2]))
+                pass
+            else:
+                break
+
+    bm.to_mesh(obj.data)
+    bm.free()
+    #cons_print(ordered_orifice)
+    #cons_print(len(boundary_verts))
+ 
+def order_loop(obj, vertices):
+    vertex_ids = {v.index for v in vertices}
+
+    # Build adjacency graph
+    adjacency = {idx: [] for idx in vertex_ids}
+
+    mesh = obj.data
+    for edge in mesh.edges:
+        a, b = edge.vertices
+
+        if a in vertex_ids and b in vertex_ids:
+            adjacency[a].append(b)
+            adjacency[b].append(a)
+
+    # Check topology
+    if not all(len(neighbors) == 2 for neighbors in adjacency.values()):
+        raise ValueError("Vertices do not form a simple closed loop.")
+
+    # Traverse loop
+    start = next(iter(vertex_ids))
+    ordered = [start]
+
+    previous = None
+    current = start
+
+    while True:
+        neighbors = adjacency[current]
+        next_vertex = neighbors[0] if neighbors[0] != previous else neighbors[1]
+
+        if next_vertex == start:
+            break
+
+        ordered.append(next_vertex)
+        previous, current = current, next_vertex
+
+    return [mesh.vertices[i] for i in ordered]
+
+def find_loop_vertex_pair(obj, loop1, loop2, idx=0):
+    if len(loop1) < len(loop2):
+        dist = float('inf')
+        vert1 = loop1[idx]
+        for vert2 in loop2:
+            if dist > np.linalg.norm(vert1.co - vert2.co, ord=2):
+                dist = np.linalg.norm(vert1.co - vert2.co, ord=2)
+                vert_pair = (vert1, vert2)
+    else:
+        dist = float('inf')
+        vert2 = loop2[idx]
+        for vert1 in loop1:
+            if dist > np.linalg.norm(vert1.co - vert2.co, ord=2):
+                dist = np.linalg.norm(vert1.co - vert2.co, ord=2)  
+                vert_pair = (vert1, vert2)
+    
+    return vert_pair  
+    
 def connect_valve_orifice_from_reference(context, valve_mode, valve_index, edges_reference): 
     """Connect the valve interface nodes with the valve orifice nodes from reference"""
     obj = bpy.context.active_object
     # Create exact valve nodes.
     build_valve_surface(context, obj, valve_mode = valve_mode, ratio = 1, valve_index = valve_index)
-    bridge_edges_ventricle(obj, edges_reference)
+    bridge_edges_ventricle(obj, edges_reference) 
     
 def smooth_basal_region(context, basal, voxel_size):
     """Smooth basal region"""
@@ -1684,10 +1779,7 @@ def bridge_edges_ventricle(obj, new_edges_vert_indices):
     bm = bmesh.from_edit_mesh(obj.data)
     bm.verts.ensure_lookup_table()
     for a, b in new_edges_vert_indices: # Create connecting edges between all vertex pairs a and b and keep them selected.
-        try:
-            bm.edges.new((bm.verts[a], bm.verts[b]))
-        except:
-            pass
+        bm.edges.new((bm.verts[a], bm.verts[b]))
         bm.verts[a].select = True
         bm.verts[b].select = True
     # Create faces between all selected connecting edges (Wireframe to Surface-mesh).
@@ -3845,28 +3937,7 @@ class MESH_OT_object_transform(bpy.types.Operator):
         # Experimental for testing edge bridge
         selected_objects = context.selected_objects
         
-        # Get active object in Edit Mode
-        ob = bpy.context.edit_object
-        me = ob.data
-        bm = bmesh.from_edit_mesh(me)
-        
-        for v in bm.verts:
-            v.select = False
-
-        for e in bm.edges:
-            if e.is_boundary:
-                for v in e.verts:
-                    v.select = True
-                    
-        bmesh.update_edit_mesh(me)
-                    
-        bpy.ops.object.vertex_group_set_active(group=str("lower_basal_edge_loop"))
-        bpy.ops.object.vertex_group_deselect()
-        
-        bm = bmesh.from_edit_mesh(me)
-        bm.select_flush_mode()
-        bmesh.update_edit_mesh(me)
-        bpy.ops.mesh.bridge_edge_loops(type='CLOSED')
+        bridge_uneven_edge_loop(selected_objects[0])
         return{"FINISHED"}
 
 def BvH_transform(source,target):
