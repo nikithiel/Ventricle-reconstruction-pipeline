@@ -69,10 +69,10 @@ AV_OUTSIDE = 1.0  # mm: up to this the AV counts as inside the cut edge, so the 
 
 
 # ---------------------------------------------------------------------------- child: one run inside its own Blender
-def run(spec, out):
-    sys.path.insert(0, spec["addons"])
+def load_addon(addons):
+    """The registered main add-on from the folder addons, set up to run without a window."""
+    sys.path.insert(0, addons)
     import addon_utils
-    import bmesh
     import mathutils
     addon_utils.enable("mesh_looptools", default_set=True)
     import mesh_looptools
@@ -93,6 +93,12 @@ def run(spec, out):
     g.cons_print = lambda data: print("[GVR]", data, flush=True)
     g.change_to_viewpoint = lambda alignment_type: None
     g.register()
+    return g
+
+
+def run(spec, out):
+    import bmesh
+    g = load_addon(spec["addons"])
     scene = bpy.context.scene
     for key, value in spec["settings"].items():
         setattr(scene, key, value)

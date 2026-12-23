@@ -136,13 +136,13 @@ Logs of approach 3 or 4 written before schema 4 get a note: Connect builds the �
 ## Import ventricle geometries 
 ![Image of the import folder](/readme_images/Import.png)\
 In the File Panel select an import folder either by manually input or by clicking the folder icon on the right side to browse through the file explorer. 
-Afterwards just click "Import ventricles" to import all the *.STL* files within the selected folder automatically.
+Afterwards just click "Import ventricles" to import all the *.STL* files within the selected folder automatically. They are placed at the top level of the scene. When it is done, all imported ventricles are selected.
 ## Setup pipeline
 ![Image of the setup pipeline](/readme_images/Pipeline.png)\
 The steps for using this pipeline are indicated by the buttons F1 up to F5. 
 F1 and F5 includes a clickable button for sorting the volumes and selecting the approach respectively. 
 1. Sort volumes\
-    1.1. Select all volumes\
+    1.1. Select all volumes (right after the import they are selected already)\
     1.2. Click button 'Sort volumes'\
     ![Image of the setup pipeline](/readme_images/Pipeline_button_one.png)
     \
@@ -157,7 +157,7 @@ F1 and F5 includes a clickable button for sorting the volumes and selecting the 
     2.6. Select a single node at the ventricle septal ventricle wall and press button 'Select node at septum' or manually change location of the septal ventricle node (before transformation) using the editboxes above the button\
     2.7. Leave Edit mode\
     2.8. Unhide all ventricles and reselect them\
-    2.9. Press button 'Translate and rotate'. This will rotate the ventricle and saves the result on a temporary save file named 'rotate' within the same directory as the import directory. Before it rotates, it runs the node-connectivity check on the selected ventricles (see *Node-connectivity check*); if that fails, for example on an open raw mesh, nothing is rotated.\
+    2.9. Press button 'Translate and rotate'. This will rotate the ventricle and saves the result on a temporary save file named 'rotate' within the same directory as the import directory. It stops if a selected ventricle is already reconstructed, because it would replace the saved raw data: delete the ventricles and import the raw data again first. Before it rotates, it runs the node-connectivity check on the selected ventricles (see *Node-connectivity check*); if that fails, for example on an open raw mesh, nothing is rotated.\
     \
     Three points are selected on a ventricle to translate and rotate the ventricles. These transformations of the local ventricle coordinate system to a global coordinate system streamline the handling of the ventricle objects in future steps.
 3. Setup valves\
@@ -201,10 +201,12 @@ F1 and F5 includes a clickable button for sorting the volumes and selecting the 
     \
     Change the valve modeling approach.
 ## Run pipeline
-Select all ventricle objects and either run all steps with the button 'Quick reconstruction' in the panel 'Geometric ventricle reconstruction pipeline' or do the following steps for a more comprehensive execution of the pipeline:\
+Select all ventricle objects (right after 'Quick reset' they are selected already) and either run all steps with the button 'Quick reconstruction' in the panel 'Geometric ventricle reconstruction pipeline' or do the following steps for a more comprehensive execution of the pipeline:\
 ![Image of the setup pipeline](/readme_images/Pipeline_optional.png)
 
 Every step triangulates the geometry it creates, so all reconstructed objects (ventricles, aorta, atrium, valve zones) are pure triangle meshes; the per-ventricle vertex count therefore rises slightly. The mitral and aortic valve discs stay untouched — same nodes, same faces — as they form the interface to atrium and aorta. **Quick reconstruction** checks the result at the end and aborts, naming the object and face in the System Console, if a non-triangular face remains or the frames stop sharing one topology. The four manual buttons triangulate too; only *Quick reconstruction* runs that final check. After it, *Quick reconstruction* also runs the valve area check (see *Check valve areas* below). That check only warns and never aborts.
+
+After *Quick reconstruction*, and after the last manual step 'Add atrium, aorta and valves', everything that was built is selected: the ventricles, aorta, atrium and valve zones. `Export ventricle` then writes all of it without selecting anything again. To reconstruct once more, for example with other valve positions, press 'Quick reset' first: *Quick reconstruction* and 'Remove basal region' stop with a message and change nothing as long as a reconstructed ventricle is selected or lies at the top level of the scene.
 
 1. Remove basal region\
     1.1. Press button 'Remove basal region' in the panel 'Geometric ventricle reconstruction pipeline'\
@@ -239,16 +241,18 @@ Every step triangulates the geometry it creates, so all reconstructed objects (v
 
 ## Quick reset
 ![Image of the dev tools panel](/readme_images/File_management_quick_reset.png)\
-By selecting all objects to delete and pressing quick reset, it will import all the files saved from the last 'Translate and Rotate' process. However, it will still use the directory specified in the "Import folder" as a reference point to find the temporary export to quick import.
+Brings back the ventricles as they were saved by the last 'Translate and rotate', for example to reconstruct again with other settings. It deletes all objects at the top level of the scene, whether they are selected or not (objects inside sub-collections, such as the templates, stay), and loads the files from the folder `rotated` in the `Import folder`. Afterwards all ventricles are selected, so *Quick reconstruction* can be started right away. Other meshes that were selected during 'Translate and rotate' are loaded too, but not selected. If the folder `rotated` holds no ventricles, it stops with a message and deletes nothing.
 
 ## Export files
 Option 1: Export ventricle function
 - specify the path in `Export folder`
-- select all objects to export
+- select all objects to export (right after the reconstruction they are selected already)
 - klick `Export ventricle`\
 ![Image of the dev tools panel](/readme_images/File_management_export_directory.png)
 
 `Export ventricle` accepts pure triangle meshes only; otherwise it stops with `non-triangular face … Please triangulate the mesh first`. Pipeline output always satisfies this, so that message means the selected object did not come from the reconstruction.
+
+If a selected ventricle is not reconstructed yet, for example right after 'Quick reset', a window asks first, because the export overwrites the ventricles in the `Export folder`. `OK` exports anyway; `Esc` or a click outside does nothing. It also asks for a finished ventricle that was imported again from an STL file, because an STL file does not store which part is a valve.
 
 Option 2: Use Blender built-in export. For this:
 

@@ -90,6 +90,22 @@ def report_error(operator, err):
     operator.report({'ERROR'}, str(err))
     return {'CANCELLED'}
 
+def select_objects(objs):
+    """Select only objs and make the first one active"""
+    bpy.ops.object.select_all(action='DESELECT')
+    for obj in objs: obj.select_set(True)
+    bpy.context.view_layer.objects.active = objs[0] if objs else None
+
+ALREADY_BUILT = "Frames are already reconstructed, press 'Quick reset' first."
+
+def built_frames(objs):
+    """The ventricle frames among objs that have their valves built in: only those have the vertex group AV"""
+    return [obj for obj in find_ventricle_objects(objs) if "AV" in obj.vertex_groups]
+
+def built_frames_left(context):
+    """Built frames in the selection or at the top level of the scene: a new reconstruction would cut them or leave them selected for the export"""
+    return built_frames([*context.scene.collection.objects, *context.selected_objects])
+
 def copy_object(input_name, output_name):
     """Copy object with given name"""
     src_obj = bpy.data.objects[input_name]
@@ -215,6 +231,8 @@ class MESH_OT_ventricle_rotate(bpy.types.Operator):
     bl_idname = 'heart.ventricle_rotate'
     bl_label = 'Rotate Ventricle using the node-coordinates of the basal, apical and septum node.' 
     def execute(self, context):
+        if built_frames(context.selected_objects): # They would replace the raw frames that 'Quick reset' loads.
+            return report_error(self, "Translate and rotate: the frames are already reconstructed. Delete them and load the raw data again with 'Import ventricles'.")
         scene = context.scene
         view_layer = context.view_layer
 
@@ -443,6 +461,7 @@ class MESH_OT_remove_basal(bpy.types.Operator):
     bl_idname = 'heart.remove_basal'
     bl_label = 'Remove basal region.'
     def execute(self, context): 
+        if built_frames_left(context): return report_error(self, ALREADY_BUILT)
         remove_multiple_basal_region(context)
         return{'FINISHED'} 
 
@@ -2600,13 +2619,15 @@ class MESH_OT_Add_Vessels_Valves(bpy.types.Operator):
         return{'FINISHED'}
     
 def add_vessels_and_valves(context): 
-    """Create objects for aorta, atrium and valves"""
+    """Create objects for aorta, atrium and valves and leave everything built selected, ready for the export"""
+    bpy.ops.object.select_all(action='DESELECT') # The steps below apply the transformation of every selected object.
     add_aorta(context)
     add_atrium(context)
     # Porous mitral valve are only inserted in the porous medium approach. For the interpolated mitral valve approach the mitral valve becomes part of the ventricle. Aortic valve is not inserted in A3.
     # imperm is merged into res in the .blend (tools/merge_imperm_into_res.py); get_valve_data() stops while it is left.
     if context.scene.approach == 4 or context.scene.approach == 5: create_porous_valve_zones(context, 'Aortic', ['A4_AV_perm', 'A4_AV_res']) 
     if context.scene.approach == 4: create_porous_valve_zones(context, 'Mitral', ['A4_MV_perm', 'A4_MV_res']) 
+    select_objects(built_frames(context.scene.collection.objects) + context.selected_objects)
 
 def add_atrium(context):
     """Copy atrium and place it above the mitral valve as a separate object"""
@@ -2734,6 +2755,7 @@ class MESH_OT_Quick_Recon(bpy.types.Operator):
     bl_label = 'Quick geometrical reconstruction of all ventricles containing all steps of the reconstruction algorithm in one execution.'
     def execute(self, context):
         if valve_template_shapes(self, context) is None: return {'CANCELLED'} # Stop before anything is built while imperm templates are left.
+        if built_frames_left(context): return report_error(self, ALREADY_BUILT)
         if context.scene.approach == 5:
             if not interpolate_ventricle(context): return{'CANCELLED'} # Interpolate ventricle geometry.
         # Remember the ventricles by name: mesh_connect_apical_and_basal() clears the selection, and the
@@ -3522,15 +3544,16 @@ class MESH_OT_import_ventricle(bpy.types.Operator):
             cons_print(f"Import ventricle: warning, duplicate frame indices {duplicates}; "
                        f"files with the same index are ordered by name.")
 
-        imported = 0
+        context.view_layer.active_layer_collection = context.view_layer.layer_collection # Into the top level, like 'Quick reset'.
+        imported = []
         for _, name, path in candidates:
             try:
-                import_stl(path)
-                imported += 1
+                imported.append(import_stl(path))
             except Exception as exc:
                 cons_print(f"Import ventricle: failed to import '{name}': {exc}")
+        if imported: select_objects(imported)
 
-        msg = f"Import ventricle: imported {imported}/{len(candidates)} stl files from '{import_dir}'."
+        msg = f"Import ventricle: imported {len(imported)}/{len(candidates)} stl files from '{import_dir}'."
         if skipped:
             msg += f" Skipped {skipped} stl file(s) without a trailing index."
         cons_print(msg)
@@ -3538,7 +3561,7 @@ class MESH_OT_import_ventricle(bpy.types.Operator):
         return {'FINISHED'} if imported else {'CANCELLED'}
     
 class MESH_OT_quick_reset(bpy.types.Operator):
-    """Quickly resets the state and reads the files in the temp folder in the import directory (WILL DELETE ANY SELECTED VERTICES)"""
+    """Delete all objects at the top level of the scene, load the frames saved by the last 'Translate and rotate' and select them"""
     bl_idname = 'heart.quick_reset'
     bl_label = 'Quick reset'
 
@@ -3551,9 +3574,15 @@ class MESH_OT_quick_reset(bpy.types.Operator):
             import_dir_raw = "//"
         temp_path = os.path.join(bpy.path.abspath(import_dir_raw), 'rotated')
 
-        if not os.path.isdir(temp_path):
-            cons_print("No temporary savestate found.")
-            return {'CANCELLED'}
+        # Frames by number, not by name (0, 1, 10, 11, 2, ...): 'Sort volumes' and the interpolation
+        # of approach 5 take the order of the frames in time from the order in the scene.
+        frames, others = {}, []
+        for name in sorted(os.listdir(temp_path)) if os.path.isdir(temp_path) else []:
+            frame = re.fullmatch(r"ventricle_(\d+)\.stl", name)
+            if frame: frames[int(frame.group(1))] = name
+            elif name.lower().endswith(".stl"): others.append(name)
+        if not frames:
+            return report_error(self, f"Quick reset: no saved frames in '{temp_path}', nothing was deleted. 'Translate and rotate' saves them there.")
 
         # 1) Alle Objekte der obersten Ebene löschen.
         #    scene.collection.objects = nur die direkt in der Wurzel liegenden
@@ -3567,11 +3596,8 @@ class MESH_OT_quick_reset(bpy.types.Operator):
         #    Reset sie ebenfalls erfasst.
         view_layer.active_layer_collection = view_layer.layer_collection
 
-        skip = {"Connectivity", "ventricle_export_manifest.txt"}
-        for name in sorted(os.listdir(temp_path)):
-            if name in skip or not name.lower().endswith(".stl"):
-                continue
-            import_stl(os.path.join(temp_path, name))
+        for name in others: import_stl(os.path.join(temp_path, name)) # Stay unselected.
+        select_objects([import_stl(os.path.join(temp_path, frames[i])) for i in sorted(frames)])
 
         return {'FINISHED'}
 
@@ -3579,6 +3605,21 @@ class MESH_OT_export_ventricle(bpy.types.Operator):
     """Exports ventricle coordinates, connectivity and STL"""
     bl_idname = 'heart.export_ventricle'
     bl_label = 'Export ventricle'
+
+    def invoke(self, context, event):
+        """Ask first if a selected frame has no valves: raw data would overwrite a finished reconstruction"""
+        frames = find_ventricle_objects(context.selected_objects)
+        if len(built_frames(frames)) == len(frames): return self.execute(context)
+        _mouse_to_middle(context)
+        return context.window_manager.invoke_props_dialog(self, width=800) # Room for a long folder path.
+
+    def draw(self, context):
+        frames = find_ventricle_objects(context.selected_objects)
+        layout = self.layout
+        layout.label(text=f"{len(frames) - len(built_frames(frames))} of {len(frames)} selected frames are not reconstructed yet (no valves).", icon='ERROR')
+        layout.label(text="The export overwrites the frames in the Export folder:")
+        layout.label(text=bpy.path.abspath((context.scene.ventricle_export_dir or "").strip() or "//"))
+        layout.label(text="OK exports anyway. Esc or a click outside: nothing happens.")
 
     def execute(self, context):
         scene = context.scene
@@ -4178,11 +4219,12 @@ def get_ventricle_index_from_name(name: str):
     return int(m.group(1)) if m else None
 
 def import_stl(filepath):
-    """Import a single STL file with whichever importer this Blender version ships."""
+    """Import a single STL file with whichever importer this Blender version ships and return the new object."""
     if "stl_import" in dir(bpy.ops.wm):
         bpy.ops.wm.stl_import(filepath=filepath)
     else:
         bpy.ops.import_mesh.stl(filepath=filepath)
+    return bpy.context.view_layer.objects.active # Both importers make the new object active.
 
 def find_ventricle_objects(objs):
     """
