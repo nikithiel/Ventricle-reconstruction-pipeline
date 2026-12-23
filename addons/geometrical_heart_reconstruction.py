@@ -3440,9 +3440,11 @@ class MESH_OT_load_settings_choice(bpy.types.Operator):
                 layout.label(text=line, icon='BLANK1')
             if choice == load_settings.SWITCH:
                 for label, folder in q.switch_folders:
-                    split = layout.split(factor=0.3)
-                    split.label(text=label, icon='BLANK1')
-                    split.label(text=folder)
+                    # Blender cuts a text that is too long in the middle; 'or': an empty folder keeps its line
+                    for i, part in enumerate(textwrap.wrap(folder, 110, break_on_hyphens=False) or [""]):
+                        split = layout.split(factor=0.2)
+                        split.label(text=label if i == 0 else "", icon='BLANK1')
+                        split.label(text=part)
         layout.separator()
         layout.label(text="OK runs the selected choice. Esc or a click outside: nothing changes.")
 
@@ -3480,7 +3482,8 @@ class MESH_OT_settings_loaded(bpy.types.Operator):
         if plan is None:
             return
         for line in plan.header:
-            layout.label(text=line)
+            for part in textwrap.wrap(line, 80, break_on_hyphens=False):
+                layout.label(text=part)
         for line in plan.notes:
             for i, part in enumerate(textwrap.wrap(line, 80)):
                 layout.label(text=part, icon='ERROR' if i == 0 else 'BLANK1')  # one icon per note, not per line
