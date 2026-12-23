@@ -117,16 +117,26 @@ Installation description: https://www.youtube.com/watch?v=cKEKuLW4oYE \
 - *Switch to case '…'* (preselected if offered): the scene works on the case of the log from now on, with its folders and all its settings as listed below. No folder of the scene's old case stays.
 - *Stay in case '…'*: the scene keeps its folders, its landmarks and its valve sizes. The other settings (valve translation and angle, the 13 setup variables, the approach) come from the log as a starting point. Then run `Calculate valve sizes` for the scene's case; the window offers it as a button if the scene has an `Import folder`.
 
-On another computer the folders in the log are often not found, for example under another user folder or drive. Then the case is where the log lies: the case folder is one level above `Session_Logs` for a session log, and an export log lies in the `Export folder`. This case folder must have the same name as the one in the log, otherwise only *Stay* is offered: rename the folder or set the folders by hand. A folder outside the case folder that is not on this computer is set to `//` (not set); set it before you export, otherwise the export lands next to the .blend. A derived folder inside the folder of the .blend is written as `//…`.
+The case is where the log lies, so you can copy a case folder to another computer or place and load its settings from there. `Load settings` goes up from the log to the first folder that holds the `Import folder` of the log (for example `STL`): this is the case folder, even if the folders in the log exist as well.
+- *The case folder has another name than in the log:* the window warns, because the log could also have been put into the wrong case by mistake. Check the folders it shows before `OK`.
+- *The scene is on this case folder already:* no question comes, and *Settings loaded* shows the warning instead. A folder of the log outside the case folder is not used if it is not on this computer or belongs to another case; then the scene keeps its own, and *Settings loaded* lists it as kept. If the `Export folder` changes, *Settings loaded* shows the old and the new one: check it before you export.
+- *The log does not lie in a case folder:* the folders in the log are used if they are on this computer; otherwise only *Stay* is offered.
+
+In the window, `//…` is a folder inside the folder of the .blend.
 
 What *Switch* loads, all at once:
-- `Import folder`, `Export folder` and `Processed geometries`: as in the log if found on this computer, else in the case folder where the log lies; a folder inside the case folder is set even if it does not exist yet (`Export ventricle` creates it);
+- `Import folder`: the one in the case folder where the log lies;
+- `Export folder`:
+  - export log: the folder where the log lies. If that is not in a case folder, the `Export folder` in the log counts first;
+  - session log: the same place in the case folder as in the log, even if it does not exist yet (`Export ventricle` creates it). A folder outside the case folder is used if it is on this computer and the scene does not export there already (the next export would overwrite the old case);
+  - otherwise it is set to `//` (not set). Then set it before you export, or the export lands next to the .blend;
+- `Processed geometries`: the `Export folder` if both were the same folder in the log. Another folder is found as for a session log; if that fails, it becomes the `Export folder` too. `//` or empty stays;
 - translation and angle of both valves, MV width, MV depth and AV diameter;
 - the 13 algorithm setup variables and the approach.
 
 What is not loaded: R_target and the valve area check tolerance (model parameters, the same for all cases; a different R_target in the log is reported), the values the pipeline steps compute themselves, the positions after the rotation, and the check boxes of the live comparison.
 
-The landmarks (basal, apex, septum) come from the rotation log in the `Import folder` of the log's case on this computer, also a derived one, never from the rotation part of an export or session log and never from another case. After a fresh import, `Translate and rotate` then repeats the old rotation without picking nodes. Press it only after a fresh import, otherwise the geometry is rotated twice. Without a rotation log in that `Import folder`, pick the landmarks by hand. A rotation log chosen directly never asks and sets only the landmarks; the window warns if it is not in the current `Import folder`.
+The landmarks (basal, apex, septum) come from the rotation log in the `Import folder` of the log's case on this computer, never from the rotation part of an export or session log and never from another case. After a fresh import, `Translate and rotate` then repeats the old rotation without picking nodes. Press it only after a fresh import, otherwise the geometry is rotated twice. Without a rotation log in that `Import folder`, pick the landmarks by hand. A rotation log chosen directly never asks and sets only the landmarks; the window warns if it is not in the current `Import folder`.
 
 After loading, the window *Settings loaded* shows the case, the file, the kind of log, its date, what was kept and what is left to do. The console lists every changed value as `old -> new`. `OK` closes the window and leaves the steps for later. A broken or foreign file changes nothing, and `Ctrl+Z` undoes the whole load.
 

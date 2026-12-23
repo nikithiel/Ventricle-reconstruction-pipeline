@@ -3427,6 +3427,8 @@ class MESH_OT_load_settings_choice(bpy.types.Operator):
         for line in q.lines():
             for part in textwrap.wrap(line, 80, break_on_hyphens=False):  # keep a folder like Ventricle-reconstruction-pipeline whole
                 layout.label(text=part)
+        for i, part in enumerate(textwrap.wrap(q.warning or "", 80)):
+            layout.label(text=part, icon='ERROR' if i == 0 else 'BLANK1')
         layout.separator()
         for choice in (load_settings.SWITCH, load_settings.STAY):
             if choice not in q.choices:

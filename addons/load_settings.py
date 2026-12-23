@@ -4,7 +4,8 @@ bpy-free, so tools/test_load_settings.py runs it without Blender. The main addon
 current scene values, calls plan_load() and sets plan.values; nothing here touches the scene.
 An export or session log of another case first returns a Question ('Switch' to the log's case or
 'Stay' in the scene's case); the window asks it, then plan_load() runs again with the choice.
-On another computer the case folder is where the log lies, if it has the same name.
+The case is where the log lies: the first folder above it that holds the Import folder of the log. The Import
+folder in the log counts only if there is none, as a copied case has other paths and often another name.
 Only case settings are loaded: no model parameters (R_target, the valve area check tolerance),
 no values the pipeline steps compute ('internal', the positions after the rotation) and no
 interface preferences (the live_* check boxes).
@@ -14,7 +15,6 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 
 SCHEMAS = (1, 2, 3, 4)
 LOG_KINDS = {"export": "Export log", "session_close": "Session log", "rotate": "Rotation log"}
@@ -22,8 +22,9 @@ LOG_KINDS = {"export": "Export log", "session_close": "Session log", "rotate": "
 TODO_VALVE_SIZES = "Calculate valve sizes"
 TODO_PICK_LANDMARKS = "Pick the landmarks by hand"
 TODO_ROTATE = "Press 'Translate and rotate' only after a fresh import"
-TODO_SET_FOLDER = {"ventricle_export_dir": "Set the Export folder",
-                   "plot_input_path": "Set the Processed geometries folder (empty: the Export folder is used)"}
+TODO_SET_EXPORT = "Set the Export folder"
+TODO_CHECK_PLOT = ("Check the Processed geometries folder: the one in the log is not used, now it is the Export "
+                   "folder.")
 SWITCH, STAY = "SWITCH", "STAY"  # the choices of the window 'Load settings: which case?'
 ROTATION_LOG = os.path.join("rotated", "gvr_rotation.json")  # in the Import folder, see session_log.write_rotation_log
 
@@ -82,7 +83,7 @@ class SettingsLogError(Exception):
 class LoadPlan:
     values: dict  # property -> new value, in panel order
     header: list  # case, file, kind of log, date, number of values
-    notes: list = field(default_factory=list)  # schema 1, Übergang before schema 4, rotation log of another folder
+    notes: list = field(default_factory=list)  # schema 1, Übergang before schema 4, log of another case or folder, Export folder
     kept: list = field(default_factory=list)  # what keeps its current value, with the reason
     todo: list = field(default_factory=list)  # the next steps
     changes: list = field(default_factory=list)  # 'property: old -> new' for the console
@@ -116,12 +117,13 @@ class Question:
     """An export or session log of another case: the window 'Load settings: which case?' asks first."""
     path: str
     kind: str  # 'Export log' or 'Session log'
-    log_case: str  # the case name of the log, None if unknown
-    log_case_dir: str  # its case folder on this computer, None if neither found nor derived
-    derived: bool  # the folders of the log are not on this computer: the case is where the log lies
+    log_case: str  # the case name in the log, None if it has none
+    log_case_dir: str  # its case folder on this computer (maybe with another name), None if not found
+    derived: bool  # the case is where the log lies, and the Import folder in the log is not that one
+    warning: str  # the case folder has another name than in the log, else None
     scene_case: str  # the case name of the scene, None if the scene has no case
     scene_case_dir: str
-    log_folders: list  # (label, folder as in the log, found on this computer)
+    log_folders: list  # (label, folder as in the log, used by 'Switch')
     switch_folders: list  # (label, folder after 'Switch'), empty without 'Switch'
     reason: str  # why there is no 'Switch', else None
     choices: tuple  # SWITCH and STAY, or only STAY
@@ -131,44 +133,51 @@ class Question:
         """The text above the choices."""
         file = os.path.basename(self.path)
         kind = {"Export log": "an export log", "Session log": "a session log"}[self.kind]
-        lines = [f"'{file}' is {kind} of case '{self.log_case}'." if self.log_case else
-                 f"'{file}' is {kind} of an unknown case (no case folder in the log)."]
+        if self.log_case:
+            lines = [f"'{file}' is {kind} of case '{self.log_case}'."]
+        elif self.log_case_dir:
+            lines = [f"'{file}' is {kind} (no case name in the log)."]
+        else:
+            lines = [f"'{file}' is {kind} of an unknown case (no case folder in the log)."]
         if self.derived:
-            lines.append("Its folders are not on this computer:")
-            lines += [f"  {label}  {raw}" for label, raw, found in self.log_folders
-                      if not found and raw.strip()]  # empty is not missing: it means the default
-            lines.append(f"The log lies in the case folder {self.log_case_dir} (same case name).")
+            lines.append(f"It lies in the case folder {self.log_case_dir}. The folders in the log are not used:")
+            unused = {label: raw for label, raw, used in self.log_folders if not used and not _not_set(raw)}
+            if _same_in_log(unused.get("Processed geometries"), unused.get("Export folder")):
+                del unused["Processed geometries"]
+            lines += [f"  {label}  {raw}" for label, raw in unused.items()]
         return lines
 
     def _names(self):
-        log = f"'{self.log_case}'" if self.log_case else "the log"
-        return log, (f"'{self.scene_case}'" if self.scene_case else "this scene")
+        """The case as its folder is called here, as the log calls it, and the scene."""
+        here = os.path.basename(self.log_case_dir) if self.log_case_dir else self.log_case
+        return tuple(f"'{name}'" if name else unnamed for name, unnamed in (
+            (here, "the log"), (self.log_case or here, "the log"), (self.scene_case, "this scene")))
 
     def label(self, choice):
         """The text of a choice; the case folders follow if both cases have the same name."""
+        here, _log, scene = self._names()
         if choice == SWITCH:
-            text, folder = f"Switch to case '{self.log_case}'", self.log_case_dir
+            text, folder = f"Switch to case {here}", self.log_case_dir
         elif self.scene_case:
-            text, folder = f"Stay in case '{self.scene_case}'", self.scene_case_dir
+            text, folder = f"Stay in case {scene}", self.scene_case_dir
         else:
             return "Keep the folders of this scene (no case set)"
-        same_name = (self.log_case or "").lower() == (self.scene_case or "").lower()
-        return f"{text} ({folder})" if same_name else text
+        return f"{text} ({folder})" if here.lower() == scene.lower() else text
 
     def explanation(self, choice):
         """The lines under a choice in the window."""
-        log, scene = self._names()
+        here, log, scene = self._names()
         if choice == SWITCH:
-            return [f"Work on {log} from now on: its folders and all its settings."]
+            return [f"Work on {here} from now on: its folders and all settings of the log."]
         return [f"Keep working on {scene} with its folders, landmarks and valve sizes.",
                 f"The other settings come from {log} as a starting point."]
 
     def tooltip(self, choice):
         """The help text when the mouse is over a choice."""
-        log, scene = self._names()
+        here, log, scene = self._names()
         if choice == SWITCH:
             rest = f"; nothing of {scene} is used any more." if self.scene_case else "."
-            return f"The scene becomes case {log}. Import, export and session logs use the folders of {log}{rest}"
+            return f"The scene becomes case {here}. Import, export and session logs use the folders of {here}{rest}"
         stays = f"The scene stays case {scene}" if self.scene_case else "The scene keeps its folders (no case set)"
         return (f"{stays}: import, export and session logs keep using its folders. From {log}: valve position and "
                 f"angle, the 13 setup variables, the approach. Not from {log}: folders, landmarks, valve sizes "
@@ -226,26 +235,20 @@ def _read_log(path):
     return data
 
 
-def _existing_dir(raw, abspath):
-    """The resolved folder if raw is absolute or relative to the .blend ('//') and exists, else None.
-
-    Other relative paths would depend on the working folder of Blender (or of the test).
-    """
-    if not raw or not (raw.startswith("//") or os.path.isabs(raw)):
-        return None
-    resolved = os.path.normpath(abspath(raw))
-    return resolved if os.path.isdir(resolved) else None
-
-
-def _no_import_dir(raw):
-    """An empty Import folder or the default '//' (next to the .blend) means no Import folder, as in
-    session_log.resolve_case_dir."""
+def _not_set(raw):
+    """An empty folder or the default '//' (next to the .blend) means 'not set', as in session_log.resolve_case_dir."""
     return (raw or "").strip() in ("", "//")
 
 
-def _case_import_dir(raw, abspath):
-    """The resolved Import folder of a case, or None."""
-    return None if _no_import_dir(raw) else _existing_dir(raw, abspath)
+def _existing_dir(raw, abspath):
+    """The resolved folder if raw is set, absolute or relative to the .blend ('//') and exists, else None.
+
+    Other relative paths would depend on the working folder of Blender (or of the test).
+    """
+    if _not_set(raw) or not (raw.startswith("//") or os.path.isabs(raw)):
+        return None
+    resolved = os.path.normpath(abspath(raw))
+    return resolved if os.path.isdir(resolved) else None
 
 
 def _text(value):
@@ -277,7 +280,7 @@ def _split(raw):
     (relative to the .blend), a drive 'C:', a UNC share (two backslashes, server and share) or ''. A leading
     '//' is always Blender's, never UNC: Python's ntpath would read '//..\\CaseA' as a share and lose the case
     name."""
-    text = raw.strip().rstrip("\\/")
+    text = raw.strip()  # not the separators at the end: '//' alone is a root
     if text.startswith("//"):
         root, text = "//", text[2:]
     elif text.startswith("\\\\"):
@@ -307,9 +310,18 @@ def _rest_in_case(raw, root, case_parts):
     return None if {".", ".."} & set(parts[n:]) else parts[n:]
 
 
+def _same_in_log(raw, other):
+    """Whether two folders of a log are the same folder on its computer."""
+    return bool(raw and other) and _rest_in_case(raw, *_split(other)) == []
+
+
 def _case_key(folder):
-    """Case folders compare as on Windows: without case."""
+    """Folders compare as on Windows: without case."""
     return os.path.normcase(os.path.normpath(folder)).lower()
+
+
+def _in_folder(folder, parent):
+    return (_case_key(folder) + os.sep).startswith(_case_key(parent) + os.sep)
 
 
 def _as_blender_folder(folder, blend_dir):
@@ -331,15 +343,24 @@ def _as_blender_folder(folder, blend_dir):
 class _Case:
     """Where the case of an export or session log is on this computer."""
     raws: dict  # property -> folder as in the log, None if missing
-    found: dict  # property -> the folder resolved on this computer, None if not found
-    root: str = ""  # the case folder as in the log: root and parts, from the Import folder
-    parts: list = field(default_factory=list)
-    name: str = None  # the case name, None if unknown
-    case_dir: str = None  # the case folder on this computer, None if neither found nor derived
+    found: dict  # property -> that folder resolved on this computer, None if not set or not found
+    root: str  # the case folder as in the log: root and parts, from the Import folder
+    parts: list
+    log_name: str  # the case name in the log, None if it has none
+    blend_dir: str  # the folder of the .blend, None if it is not saved
+    case_dir: str = None  # the case folder on this computer, None if not found
     import_dir: str = None
-    derived: bool = False  # the folders of the log are not found: the case is where the log lies
+    derived: bool = False  # the case is where the log lies, and the Import folder in the log is not that one
+    export_log_dir: str = None  # the folder of an export log if that may be the Export folder, else None
     reason: str = None  # why there is no 'Switch'
-    blend_dir: str = None  # the folder of the .blend, None if it is not saved
+
+    @property
+    def name(self):
+        return os.path.basename(self.case_dir) if self.case_dir else self.log_name
+
+    @property
+    def renamed(self):
+        return bool(self.log_name and self.log_name.lower() != self.name.lower())
 
 
 def _find_case(path, data, abspath):
@@ -348,73 +369,109 @@ def _find_case(path, data, abspath):
         raw = _get(data, key, "text")
         raws[prop] = None if raw is _MISSING else raw
     found = {prop: _existing_dir(raw, abspath) for prop, raw in raws.items()}  # each a network check for UNC
-    if _no_import_dir(raws["ventricle_import_dir"]):
-        found["ventricle_import_dir"] = None
     blend_dir = abspath("//")  # '' for an unsaved .blend in Blender; '//' left as is resolves nothing
     saved = not blend_dir.startswith("//") and os.path.isabs(blend_dir) and os.path.isdir(blend_dir)
-    case = _Case(raws, found, blend_dir=blend_dir if saved else None)
     import_raw = raws["ventricle_import_dir"]
-    root, parts = ("", []) if _no_import_dir(import_raw) else _split(import_raw)
-    case.root, case.parts = root, parts[:-1]
-    if found["ventricle_import_dir"]:
-        case.import_dir = found["ventricle_import_dir"]
-        case.case_dir = os.path.dirname(case.import_dir)
-        case.name = os.path.basename(case.case_dir)
-        return case
-    case.name = _case_name(parts)
-    if case.name is None:
-        case.reason = "To switch to the case of this log, set its folders by hand."
-        return case
-    new_case = _case_dir_where_log_lies(path, data["meta"]["trigger"], raws["ventricle_export_dir"], case.root,
-                                        case.parts)
-    import_dir = os.path.join(new_case, parts[-1]) if new_case else None
-    if new_case is None:
-        case.reason = (f"The folders of case '{case.name}' are not on this computer, and the log does not lie in its "
-                       "case folder: set the folders by hand.")
-    elif os.path.basename(new_case).lower() != case.name.lower():
-        case.reason = (f"The log is from case '{case.name}' but lies in '{os.path.basename(new_case)}': rename the "
-                       "folder or set the folders by hand.")
-    elif not os.path.isdir(import_dir):
-        case.reason = f"The case folder {new_case} has no Import folder '{parts[-1]}': set the folders by hand."
+    root, parts = ("", []) if _not_set(import_raw) else _split(import_raw)
+    case = _Case(raws, found, root, parts[:-1], _case_name(parts), blend_dir if saved else None)
+    import_name = parts[-1] if parts and parts[-1] not in (".", "..") else None
+    located = _case_dir_above_log(path, import_name) if import_name else None
+    in_log = found["ventricle_import_dir"]
+    if located:
+        case.case_dir, case.import_dir = located, os.path.join(located, import_name)
+        case.derived = not (in_log and _case_key(in_log) == _case_key(case.import_dir))
+    elif in_log and case.log_name:  # without a case name ('//STL') it may be the folder of any case
+        case.import_dir, case.case_dir = in_log, os.path.dirname(in_log)
+    elif import_name:
+        case.reason = f"No folder above the log holds the Import folder '{import_name}': set the folders by hand."
     else:
-        case.derived, case.case_dir, case.import_dir = True, new_case, import_dir
+        case.reason = "To switch to the case of this log, set its folders by hand."
+    # 'Export ventricle' writes its log into the Export folder. Only a log copied on its own is not there any more.
+    export_missing = not _not_set(raws["ventricle_export_dir"]) and not found["ventricle_export_dir"]
+    if data["meta"]["trigger"] == "export" and (located or export_missing):
+        case.export_log_dir = os.path.dirname(os.path.abspath(path))
     return case
 
 
-def _case_dir_where_log_lies(path, trigger, export_raw, root, case_parts):
-    """The case folder where the log lies: above Session_Logs for a session log. An export log lies in the Export
-    folder: the case folder is that folder without the Export folder's rest in the case of the log."""
-    log_dir = os.path.dirname(os.path.abspath(path))
-    if trigger == "session_close":
-        return os.path.dirname(log_dir) if os.path.basename(log_dir).lower() == "session_logs" else None
-    rest = _rest_in_case(export_raw, root, case_parts) if export_raw else None
-    if rest is None:
-        return None
-    parts = list(Path(log_dir).parts)
-    n = len(parts) - len(rest)
-    if n < 1 or [p.lower() for p in parts[n:]] != [p.lower() for p in rest]:
-        return None
-    return str(Path(*parts[:n]))
+def _case_dir_above_log(path, import_name):
+    """The first folder from the log upwards that holds the Import folder; a drive or share itself is no case."""
+    folder = os.path.dirname(os.path.abspath(path))
+    while os.path.basename(folder):
+        if os.path.isdir(os.path.join(folder, import_name)):
+            return folder
+        folder = os.path.dirname(folder)
+    return None
 
 
-def _plan_folders(case, same, plan):
+def _value(case, prop, folder):
+    """The value for a folder: as in the log if that leads to it, else as Blender's folder browser writes it."""
+    found = case.found[prop]
+    return case.raws[prop] if found and _case_key(found) == _case_key(folder) else \
+        _as_blender_folder(folder, case.blend_dir)
+
+
+def _plan_folders(case, same, scene_dir, scene_export, plan):
     """'Switch': the folders of the log's case on this computer, never a folder of the scene's other case."""
-    for prop, key in FOLDERS:
-        raw = case.raws[prop]
+    export_raw, plot_raw = case.raws["ventricle_export_dir"], case.raws["plot_input_path"]
+
+    def of_other_case(folder):
+        """Not a folder for this case: a '//' folder may lead to the scene's old case by chance, and the next export
+        would overwrite the other case, as all exports have the same file names."""
+        if _in_folder(folder, case.case_dir):
+            return False
+        if same:  # a log of another case that lies in the scene's case
+            return case.renamed
+        return bool(scene_dir and _in_folder(folder, scene_dir)
+                    or scene_export and _case_key(folder) == _case_key(scene_export))
+
+    def from_log(prop):
+        """At the same place in the case folder (set even if it does not exist yet, the export creates it), else as in
+        the log if it is on this computer. None if it is not, or belongs to another case."""
+        raw, found = case.raws[prop], case.found[prop]
         rest = _rest_in_case(raw, case.root, case.parts) if raw else None
-        if case.found[prop]:
-            plan.values[prop] = raw
-        elif prop == "ventricle_import_dir":
-            plan.values[prop] = _as_blender_folder(case.import_dir, case.blend_dir)
-        elif raw is not None and not raw.strip():  # empty: next to the .blend, or the Export folder
-            plan.values[prop] = raw
-        elif rest is not None:  # in the case folder: set even if it does not exist yet, the export creates it
-            plan.values[prop] = _as_blender_folder(os.path.join(case.case_dir, *rest), case.blend_dir)
-        elif same:  # the scene's folder belongs to this case, so it stays
-            plan.kept.append(f"{key}: missing in the log" if raw is None else f"{key}: folder '{raw}' not found")
+        if rest is not None:
+            return _value(case, prop, os.path.join(case.case_dir, *rest))
+        return raw if found and not of_other_case(found) else None
+
+    def keep(prop):  # the scene has this case already: its folder stays
+        raw, key = case.raws[prop], dict(FOLDERS)[prop]
+        if raw is None:
+            plan.kept.append(f"{key}: missing in the log")
+        elif case.found[prop]:
+            plan.kept.append(f"{key}: folder '{raw}' is from case '{case.log_name}', not used")
         else:
-            plan.values[prop] = "//"
-            plan.todo.append(TODO_SET_FOLDER[prop])
+            plan.kept.append(f"{key}: folder '{raw}' not found")
+
+    plan.values["ventricle_import_dir"] = _value(case, "ventricle_import_dir", case.import_dir)
+
+    log_dir = case.export_log_dir
+    if log_dir and (_in_folder(log_dir, case.case_dir) or not same and not of_other_case(log_dir)):
+        export = _value(case, "ventricle_export_dir", log_dir)
+    else:  # also for an export log on its own if the scene has this case already
+        export = from_log("ventricle_export_dir")
+    if export:
+        plan.values["ventricle_export_dir"] = export
+    elif same and (export_raw is None or not _not_set(export_raw)):
+        keep("ventricle_export_dir")
+    else:
+        plan.values["ventricle_export_dir"] = "//"
+        plan.todo.append(TODO_SET_EXPORT)
+
+    if plot_raw is not None and _not_set(plot_raw):  # the volume comparison then uses the Export folder
+        plan.values["plot_input_path"] = plot_raw
+        return
+    if "ventricle_export_dir" in plan.values and _same_in_log(plot_raw, export_raw):
+        plan.values["plot_input_path"] = plan.values["ventricle_export_dir"]
+        return
+    plot = from_log("plot_input_path")
+    if plot:
+        plan.values["plot_input_path"] = plot
+    elif same:
+        keep("plot_input_path")
+    else:
+        plan.values["plot_input_path"] = plan.values["ventricle_export_dir"]
+        if TODO_SET_EXPORT not in plan.todo:
+            plan.todo.append(TODO_CHECK_PLOT)
 
 
 def _check_types(data):
@@ -476,17 +533,19 @@ def _plan_landmarks(import_dir, plan):
         plan.todo.append(TODO_PICK_LANDMARKS)
 
 
-def _question(path, kind, case, scene_dir, choices):
+def _question(path, kind, case, scene_dir, scene_export, choices):
     folders = LoadPlan(values={}, header=[])
     if SWITCH in choices:
-        _plan_folders(case, False, folders)
+        _plan_folders(case, False, scene_dir, scene_export, folders)
     return Question(
-        path=path, kind=kind, log_case=case.name, log_case_dir=case.case_dir, derived=case.derived,
+        path=path, kind=kind, log_case=case.log_name, log_case_dir=case.case_dir, derived=case.derived,
+        warning="This case folder has another name than in the log: check that it is the right case."
+        if case.renamed else None,
         scene_case=os.path.basename(scene_dir) if scene_dir else None, scene_case_dir=scene_dir,
-        log_folders=[(FOLDER_LABELS[prop], case.raws[prop], case.found[prop] is not None) for prop, _key in FOLDERS
-                     if case.raws[prop] is not None],
-        switch_folders=[(FOLDER_LABELS[prop], value + "  (not found: set it after loading)"
-                         if TODO_SET_FOLDER.get(prop) in folders.todo else value)
+        log_folders=[(FOLDER_LABELS[prop], case.raws[prop], folders.values.get(prop) == case.raws[prop])
+                     for prop, _key in FOLDERS if case.raws[prop] is not None],
+        switch_folders=[(FOLDER_LABELS[prop], value + "  (not set: set it after loading)"
+                         if prop == "ventricle_export_dir" and TODO_SET_EXPORT in folders.todo else value)
                         for prop, value in folders.values.items()],
         reason=case.reason, choices=choices, default=choices[0])
 
@@ -511,7 +570,7 @@ def plan_load(path, current, abspath, choice=None):
         # The case is where the file lies (<case>/<Import>/rotated/), not the scene's Import folder.
         folder = os.path.dirname(os.path.abspath(path))
         import_dir = os.path.dirname(folder) if os.path.basename(folder) == "rotated" else None
-        scene_dir = _case_import_dir(current.get("ventricle_import_dir"), abspath)
+        scene_dir = _existing_dir(current.get("ventricle_import_dir"), abspath)
         if not (import_dir and scene_dir and os.path.normcase(import_dir) == os.path.normcase(scene_dir)):
             plan.notes.append("This rotation log is not in the current Import folder: its landmarks may belong to "
                               "another case.")
@@ -519,14 +578,15 @@ def plan_load(path, current, abspath, choice=None):
     else:
         _check_types(data)
         case = _find_case(path, data, abspath)
-        scene_import = _case_import_dir(current.get("ventricle_import_dir"), abspath)
+        scene_import = _existing_dir(current.get("ventricle_import_dir"), abspath)
         scene_dir = os.path.dirname(scene_import) if scene_import else None
+        scene_export = _existing_dir(current.get("ventricle_export_dir"), abspath)
         same = bool(case.case_dir and scene_dir and _case_key(case.case_dir) == _case_key(scene_dir))
         # 'Switch' needs the Import folder of the log's case on this computer; the same case asks nothing.
         choices = (SWITCH,) if same else (SWITCH, STAY) if case.import_dir else (STAY,)
         if choice is None:
             if not same:
-                return _question(path, LOG_KINDS[meta["trigger"]], case, scene_dir, choices)
+                return _question(path, LOG_KINDS[meta["trigger"]], case, scene_dir, scene_export, choices)
             choice = SWITCH
         if choice not in choices:
             raise ValueError(f"load settings: the choice {choice!r} was not offered ({', '.join(choices)})")
@@ -535,11 +595,18 @@ def plan_load(path, current, abspath, choice=None):
             plan.todo.append(TODO_VALVE_SIZES)
             plan.valve_sizes_out_of_date = True
             import_dir = scene_import
-            source = f"settings from case '{case.name}'" if case.name else "settings from an unknown case"
+            log_name = case.log_name or case.name
+            source = f"settings from case '{log_name}'" if log_name else "settings from an unknown case"
             case_line = f"{os.path.basename(scene_dir)} ({source})" if scene_dir else \
                 f"unknown (no valid Import folder), {source}"
         else:
-            _plan_folders(case, same, plan)
+            if case.renamed:
+                plan.notes.append(f"The log is from case '{case.log_name}' but lies in '{case.name}': check that it "
+                                  "belongs to this case.")
+            _plan_folders(case, same, scene_dir, scene_export, plan)
+            old, new = current.get("ventricle_export_dir") or "", plan.values.get("ventricle_export_dir")
+            if same and not _not_set(new) and _case_key(abspath(new)) != _case_key(abspath(old)):  # no question showed it
+                plan.notes.append(f"The Export folder has changed: '{old}' -> '{new}'. Check it before you export.")
             _plan_settings(data, current, plan)
             _plan_sizes(data, plan)
             _plan_landmarks(case.import_dir, plan)

@@ -402,7 +402,7 @@ def test_moved_case_session_log(tmp) -> None:
           f"the question names the case of the log and of the scene ({q.log_case}, {q.scene_case})")
     check(q.log_folders == [("Import folder", A_CASE + "\\STL\\", False), ("Export folder", A_CASE + "\\export\\", False),
                             ("Processed geometries", A_CASE + "\\export\\", False)],
-          f"the folders as in the log, none found on this computer ({q.log_folders})")
+          f"the folders as in the log, 'Switch' uses none of them ({q.log_folders})")
     check(q.derived and q.log_case_dir == str(case) and q.reason is None,
           f"derived: the case folder is where the log lies ({q.log_case_dir})")
     check(q.switch_folders == [("Import folder", folder(case / "STL")), ("Export folder", folder(case / "export")),
@@ -410,10 +410,11 @@ def test_moved_case_session_log(tmp) -> None:
           f"the folders after 'Switch' are in the case folder on this computer ({q.switch_folders})")
     check(q.choices == (ls.SWITCH, ls.STAY) and q.default == ls.SWITCH, "both choices, 'Switch' preselected")
     lines = q.lines()
-    check(lines[0] == "'session_2026-11-20_14-00-00.json' is a session log of case 'CaseA'."
-          and "Its folders are not on this computer:" in lines and f"  Import folder  {A_CASE}\\STL\\" in lines
-          and f"The log lies in the case folder {case} (same case name)." in lines,
-          f"the window says why it asks ({lines})")
+    check(lines == ["'session_2026-11-20_14-00-00.json' is a session log of case 'CaseA'.",
+                    f"It lies in the case folder {case}. The folders in the log are not used:",
+                    f"  Import folder  {A_CASE}\\STL\\", f"  Export folder  {A_CASE}\\export\\"],
+          f"the window says why it asks; Processed geometries is the Export folder, so it is not listed ({lines})")
+    check(q.warning is None, f"the same case name: no warning ({q.warning})")
 
     plan = ls.plan_load(log, scene_on(other), identity, ls.SWITCH)
     v = plan.values
@@ -455,22 +456,14 @@ def test_moved_case_export_log(tmp) -> None:
 
 
 def test_no_switch(tmp) -> None:
-    print("-- T4.13 another case name where the log lies: no 'Switch'")
-    case = make_case(Path(tmp) / "no_switch", "CaseA_B", LANDMARKS)
-    log = foreign_log(case / "Session_Logs" / "session_2026-11-20_14-00-00.json")
-    q = ls.plan_load(log, CURRENT, identity)
-    check(getattr(q, "choices", None) == (ls.STAY,) and q.default == ls.STAY and q.switch_folders == []
-          and not q.derived and q.log_case == "CaseA",
-          f"only 'Stay', preselected, no folders for 'Switch' ({getattr(q, 'choices', None)})")
-    check(getattr(q, "reason", None) == "The log is from case 'CaseA' but lies in 'CaseA_B': rename the folder or set "
-          "the folders by hand.", f"the question says why ({getattr(q, 'reason', None)})")
-
     print("-- T4.13 the case folder where the log lies has no Import folder")
     case = Path(tmp) / "no_switch" / "CaseA"
     log = foreign_log(case / "Session_Logs" / "session_2026-11-20_14-00-00.json")
     q = ls.plan_load(log, CURRENT, identity)
-    check(getattr(q, "choices", None) == (ls.STAY,) and "STL" in (q.reason or ""),
-          f"only 'Stay', the reason names the missing Import folder ({getattr(q, 'reason', None)})")
+    check(getattr(q, "choices", None) == (ls.STAY,) and q.default == ls.STAY and q.switch_folders == []
+          and q.log_case == "CaseA" and not q.derived, f"only 'Stay', no folders for 'Switch' ({getattr(q, 'choices', q)})")
+    check(q.reason == "No folder above the log holds the Import folder 'STL': set the folders by hand.",
+          f"the window says why ({q.reason})")
 
     print("-- T4.13 the Import folder '//' in the log: unknown case")
     case = make_case(Path(tmp) / "no_switch", "CaseC", LANDMARKS)
@@ -492,6 +485,304 @@ def test_no_switch(tmp) -> None:
         check("SWITCH" in str(e), f"'Switch' without the offer is a programming error ({e})")
 
 
+SESSION, EXPORT = "Session_Logs/session_2026-11-20_14-00-00.json", "export/gvr_settings.json"  # in the case folder
+OTHER_NAME = "This case folder has another name than in the log: check that it is the right case."
+
+
+def switch_values(log, current, abspath=identity):
+    """'Switch' after the question: (Import folder, Export folder, Processed geometries), and the plan."""
+    plan = after_question(log, current, abspath, ls.SWITCH)
+    folders = tuple(plan.values.get(p) for p in ("ventricle_import_dir", "ventricle_export_dir", "plot_input_path"))
+    shown = tuple(value.split("  (")[0] for _, value in ls.plan_load(log, current, abspath).switch_folders)
+    check(shown == folders, f"the window shows the folders that are then set ({shown})")
+    return folders, plan
+
+
+def test_renamed_copy(tmp) -> None:
+    case = make_case(Path(tmp) / "renamed", "CaseA_copy", LANDMARKS)
+    other = make_case(Path(tmp) / "renamed", "CaseX", LANDMARKS_X)
+    note = "The log is from case 'CaseA' but lies in 'CaseA_copy': check that it belongs to this case."
+    for trigger, file in (("session_close", SESSION), ("export", EXPORT)):
+        print(f"-- T4.20 the case folder has another name than in the log ({file}): 'Switch' with a warning")
+        log = foreign_log(case / file, trigger=trigger)
+        q = ls.plan_load(log, scene_on(other), identity)
+        check(getattr(q, "choices", None) == (ls.SWITCH, ls.STAY) and q.default == ls.SWITCH and q.warning == OTHER_NAME,
+              f"'Switch' is preselected, the window warns ({getattr(q, 'warning', q)})")
+        check(q.lines()[0].endswith("log of case 'CaseA'.") and str(case) in q.lines()[1],
+              f"the first lines name the case of the log and the folder where it lies ({q.lines()[:2]})")
+        check(q.label(ls.SWITCH) == "Switch to case 'CaseA_copy'"
+              and q.explanation(ls.SWITCH) == ["Work on 'CaseA_copy' from now on: its folders and all settings of the log."]
+              and "becomes case 'CaseA_copy'" in q.tooltip(ls.SWITCH) and "'CaseA'" not in q.tooltip(ls.SWITCH),
+              f"'Switch' names the folder on this computer ({q.label(ls.SWITCH)}; {q.tooltip(ls.SWITCH)})")
+        check(q.label(ls.STAY) == "Stay in case 'CaseX'"
+              and q.explanation(ls.STAY)[1] == "The other settings come from 'CaseA' as a starting point."
+              and "From 'CaseA':" in q.tooltip(ls.STAY), f"'Stay' names the case of the log ({q.explanation(ls.STAY)})")
+        folders, plan = switch_values(log, scene_on(other))
+        check(folders == (folder(case / "STL"), folder(case / "export"), folder(case / "export"))
+              and plan.values.get("pos_top") == LANDMARKS[0], f"the folders and landmarks of the copy ({folders})")
+        check(plan.header[0] == f"Case: CaseA_copy (folders in {case})" and note in plan.notes,
+              f"'Settings loaded' names the folder and warns ({plan.header[0]}; {plan.notes})")
+        plan = ls.plan_load(log, scene_on(other), identity, ls.STAY)
+        check(plan.header[0] == "Case: CaseX (settings from case 'CaseA')" and note not in plan.notes,
+              f"after 'Stay' no warning, the settings are from 'CaseA' ({plan.header[0]}; {plan.notes})")
+
+    print("-- T4.20 a session log directly in the case folder")
+    case = make_case(Path(tmp) / "no_session_folder", "CaseA", LANDMARKS)
+    folders, _ = switch_values(foreign_log(case / "session_2026-11-20_14-00-00.json"), scene_on(other))
+    check(folders == (folder(case / "STL"), folder(case / "export"), folder(case / "export")),
+          f"the case is found, 'Session_Logs' is not needed ({folders})")
+
+    print("-- T4.20 the original and its copy on the same computer")
+    original = make_case(Path(tmp) / "original", "CaseA", LANDMARKS_X)
+    log = foreign_log(case / SESSION, ventricle_import_dir=str(original / "STL"),
+                      ventricle_export_dir=str(original / "export"), plot_input_path=str(original / "export"))
+    folders, plan = switch_values(log, scene_on(other))
+    check(folders == (folder(case / "STL"), folder(case / "export"), folder(case / "export"))
+          and plan.values.get("pos_top") == LANDMARKS[0], f"the log of the copy leads to the copy ({folders})")
+    outside = Path(tmp) / "original" / "Exports"
+    outside.mkdir()
+    folders, _ = switch_values(foreign_log(case / EXPORT, "export", ventricle_import_dir=str(original / "STL"),
+                                           ventricle_export_dir=str(outside), plot_input_path=str(outside)),
+                               scene_on(other))
+    check(folders[1:] == (folder(case / "export"), folder(case / "export")),
+          f"its export log too, not to the Export folder of the original outside its case folder ({folders})")
+
+    print("-- T4.20 a case folder inside the scene's case folder: the first folder above the log counts")
+    inner = make_case(other / "backup", "CaseA", LANDMARKS)
+    folders, plan = switch_values(foreign_log(inner / SESSION), scene_on(other))
+    check(folders == (folder(inner / "STL"), folder(inner / "export"), folder(inner / "export"))
+          and plan.values.get("pos_top") == LANDMARKS[0], f"the inner case, not the outer one ({folders})")
+    log = foreign_log(inner / SESSION, ventricle_export_dir="//export/", plot_input_path="//export/")
+    folders, _ = switch_values(log, scene_on(other), blend_in(inner))
+    check(folders[1:] == ("//export/", "//export/"), f"its folders are not taken for the scene's old case ({folders})")
+
+    print("-- T4.20 the names differ only in upper and lower case")
+    lower = make_case(Path(tmp) / "lower_case", "casea", LANDMARKS)
+    log = foreign_log(lower / SESSION)
+    q = ls.plan_load(log, scene_on(other), identity)
+    check(getattr(q, "log_case_dir", None) == str(lower) and q.warning is None
+          and not any("lies in" in n for n in ls.plan_load(log, scene_on(lower), identity).notes),
+          f"the same name on Windows: no warning ({getattr(q, 'warning', q)})")
+
+
+SET_EXPORT = "Set the Export folder"
+
+
+def test_export_folder(tmp) -> None:
+    tmp = Path(tmp) / "export_folder"
+    other = make_case(tmp, "CaseX", LANDMARKS_X)
+    outside = "E:\\Exporte\\CaseA_A4\\"
+
+    print("-- T4.21 an export log lies in the Export folder, wherever that was on the other computer")
+    case = make_case(tmp / "outside", "CaseA", LANDMARKS)
+    log = foreign_log(case / EXPORT, "export", ventricle_export_dir=outside, plot_input_path=outside)
+    folders, plan = switch_values(log, scene_on(other))
+    check(folders == (folder(case / "STL"), folder(case / "export"), folder(case / "export"))
+          and not any("folder" in t for t in plan.todo), f"it was outside the case folder ({folders}, {plan.todo})")
+    for name in ("export_new", "results/A4"):
+        folders, _ = switch_values(foreign_log(case / name / "gvr_settings.json", "export"), scene_on(other))
+        check(folders == (folder(case / "STL"), folder(case / name), folder(case / name)),
+              f"it is called {name} here ({folders})")
+
+    print("-- T4.21 '//STL' in the log: the .blend lay in the case folder of the other computer")
+    in_blend = dict(ventricle_import_dir="//STL/", ventricle_export_dir="//export/", plot_input_path="//export/")
+    for blend, where in ((identity, "unsaved"), (blend_in(other), "in the folder of the scene's case")):
+        for trigger, file in (("session_close", SESSION), ("export", EXPORT)):
+            log = foreign_log(case / file, trigger, **in_blend)
+            folders, _ = switch_values(log, scene_on(other), blend)
+            check(folders == (folder(case / "STL"), folder(case / "export"), folder(case / "export")),
+                  f"the .blend is {where}: the folders of the log's case ({Path(log).name}: {folders})")
+    q = ls.plan_load(log, scene_on(other), blend_in(other))
+    check(q.lines()[0] == "'gvr_settings.json' is an export log (no case name in the log)." and q.warning is None
+          and q.label(ls.SWITCH) == "Switch to case 'CaseA'", f"no case name in the log: no warning ({q.lines()[0]})")
+    folders, plan = switch_values(foreign_log(case / SESSION, **in_blend | {"ventricle_export_dir": "//",
+                                                                            "plot_input_path": "//"}), scene_on(other))
+    check(folders == (folder(case / "STL"), folder(case), "//") and SET_EXPORT not in plan.todo,
+          f"Export folder '//' was the case folder, Processed geometries '//' stays ({folders}, {plan.todo})")
+
+    print("-- T4.21 '//STL' in a log outside of any case folder is never the case next to the .blend")
+    log = foreign_log(tmp / "single" / "session.json", **in_blend)
+    q = ls.plan_load(log, scene_on(other), blend_in(other))
+    check(getattr(q, "choices", None) == (ls.STAY,) and q.lines()[0].endswith("of an unknown case (no case folder in the log)."),
+          f"only 'Stay' ({getattr(q, 'choices', q)})")
+
+    print("-- T4.21 a folder of the log that happens to be in the scene's old case is not used")
+    moved = make_case(tmp / "in_old_case", "CaseA", LANDMARKS)
+    log = foreign_log(moved / SESSION, ventricle_export_dir="//export/", plot_input_path="//export/")
+    folders, plan = switch_values(log, scene_on(other), blend_in(other))
+    check(folders == (folder(moved / "STL"), "//", "//") and SET_EXPORT in plan.todo,
+          f"'//' and To do instead of the old case ({folders}, {plan.todo})")
+
+    print("-- T4.21 an export log outside of any case folder")
+    single = tmp / "single" / "gvr_settings.json"
+    own = dict(ventricle_import_dir=str(case / "STL"), ventricle_export_dir=str(case / "export"),
+               plot_input_path=str(case / "export"))
+    folders, _ = switch_values(foreign_log(single, "export", **own), scene_on(other))
+    check(folders == tuple(own.values()), f"its folders are on this computer: as in the log ({folders})")
+    folders, _ = switch_values(foreign_log(single, "export", **own | {"ventricle_export_dir": outside,
+                                                                      "plot_input_path": outside}), scene_on(other))
+    check(folders == (str(case / "STL"), folder(tmp / "single"), folder(tmp / "single")),
+          f"only its Export folder is missing: the folder of the log ({folders})")
+    for place in (tmp / "single", tmp):
+        folders, plan = switch_values(foreign_log(place / "gvr_settings.json", "export", **own | {
+            "ventricle_export_dir": "//", "plot_input_path": "//"}), scene_on(other), blend_in(tmp))
+        check(folders[1:] == ("//", "//") and SET_EXPORT in plan.todo,
+              f"Export folder '//' in the log means not set: '//' and To do ({place.name}: {folders}, {plan.todo})")
+
+    print("-- T4.21 Export folder '//' in the log and the .blend was not in the case folder: not set")
+    log = foreign_log(case / SESSION, ventricle_export_dir="//", plot_input_path="//")
+    folders, plan = switch_values(log, scene_on(other), blend_in(tmp))
+    check(folders == (folder(case / "STL").replace(str(tmp) + os.sep, "//"), "//", "//")
+          and SET_EXPORT in plan.todo, f"'//' and To do ({folders}, {plan.todo})")
+    plan = ls.plan_load(log, scene_on(case), blend_in(tmp))
+    check(isinstance(plan, ls.LoadPlan) and plan.values.get("ventricle_export_dir") == "//" and SET_EXPORT in plan.todo,
+          f"the same without a question, if the scene is on this case ({getattr(plan, 'todo', plan)})")
+
+
+def test_processed_geometries(tmp) -> None:
+    print("-- T4.22 Processed geometries was another folder than the Export folder")
+    tmp = Path(tmp) / "processed"
+    case = make_case(tmp, "CaseA", LANDMARKS)
+    other = make_case(tmp, "CaseX", LANDMARKS_X)
+    check_plot = "Check the Processed geometries folder: the one in the log is not used, now it is the Export folder."
+    for trigger, file in (("session_close", SESSION), ("export", EXPORT)):
+        log = foreign_log(case / file, trigger, plot_input_path="E:\\Vergleich\\")
+        folders, plan = switch_values(log, scene_on(other))
+        check(folders == (folder(case / "STL"), folder(case / "export"), folder(case / "export")) and check_plot in plan.todo,
+              f"not on this computer: the Export folder, and To do ({Path(log).name}: {folders[2]}, {plan.todo})")
+        q = ls.plan_load(log, scene_on(other), identity)
+        check("  Processed geometries  E:\\Vergleich\\" in q.lines(), f"the window lists it ({q.lines()[2:]})")
+    folders, plan = switch_values(foreign_log(case / SESSION, plot_input_path="E:\\Vergleich\\",
+                                              ventricle_export_dir="E:\\Exporte\\"), scene_on(other))
+    check(folders[1:] == ("//", "//") and SET_EXPORT in plan.todo and check_plot not in plan.todo,
+          f"the Export folder is not known either: only 'Set the Export folder' ({folders}, {plan.todo})")
+    folders, plan = switch_values(foreign_log(case / SESSION, plot_input_path=A_CASE + "\\compare\\"), scene_on(other))
+    check(folders[2] == folder(case / "compare") and check_plot not in plan.todo,
+          f"in the case folder: the same place here, even if it does not exist yet ({folders[2]})")
+    here = tmp / "compare_here"
+    here.mkdir()
+    folders, _ = switch_values(foreign_log(case / EXPORT, "export", plot_input_path=str(here)), scene_on(other))
+    check(folders[2] == str(here), f"outside, but on this computer: as in the log ({folders[2]})")
+    q = ls.plan_load(foreign_log(case / EXPORT, "export", plot_input_path=str(here)), scene_on(other), identity)
+    check(not any(line.startswith("  Processed") for line in q.lines()),
+          f"then the window does not list it as not used ({q.lines()[2:]})")
+
+
+def test_log_in_wrong_case(tmp) -> None:
+    print("-- T4.23 a log of CaseA lies by mistake in the case of the scene")
+    case = make_case(Path(tmp) / "wrong_case", "CaseX", LANDMARKS_X)
+    note = "The log is from case 'CaseA' but lies in 'CaseX': check that it belongs to this case."
+    for trigger, file in (("session_close", SESSION), ("export", EXPORT)):
+        plan = ls.plan_load(foreign_log(case / file, trigger), scene_on(case), identity)
+        check(isinstance(plan, ls.LoadPlan) and note in plan.notes and plan.header[0] == "Case: CaseX"
+              and plan.values.get("ventricle_import_dir") == folder(case / "STL"),
+              f"{file}: no question, 'Settings loaded' warns ({getattr(plan, 'notes', plan)})")
+
+
+def test_same_case_folders(tmp) -> None:
+    tmp = Path(tmp) / "same_case"
+    case = make_case(tmp, "CaseX", LANDMARKS_X)
+    outside, gone, compare = tmp / "Exports" / "CaseA", "E:\\Exporte\\A4\\", "E:\\Vergleich\\"
+    outside.mkdir(parents=True)
+
+    def load(log, abspath=identity):
+        """The scene is on this case already: no question. (Export folder, Processed geometries), and what is kept."""
+        plan = ls.plan_load(log, scene_on(case), abspath)
+        return tuple(plan.values.get(p, "kept") for p in ("ventricle_export_dir", "plot_input_path")), plan.kept
+
+    print("-- T4.24 a log of CaseA in the scene's case, its Export folder is outside and on this computer")
+    both = dict(ventricle_export_dir=str(outside), plot_input_path=str(outside))
+    folders, kept = load(foreign_log(case / SESSION, **both))
+    check(folders == ("kept", "kept") and f"files.export_dir: folder '{outside}' is from case 'CaseA', not used" in kept
+          and f"comparison.plot_input_path: folder '{outside}' is from case 'CaseA', not used" in kept,
+          f"the scene's folders stay, 'Kept' says why ({folders}, {kept})")
+    folders, kept = load(foreign_log(case / SESSION, ventricle_import_dir="C:\\Daten\\A\\Faelle\\CaseX\\STL\\", **both))
+    check(folders == (str(outside), str(outside)), f"a log of the scene's case: as in the log ({folders}, {kept})")
+    (case / "export_2").mkdir()
+    folders, kept = load(foreign_log(case / SESSION, ventricle_export_dir="//export_2/", plot_input_path="//export_2/"),
+                         blend_in(case))
+    check(folders == ("//export_2/", "//export_2/"), f"a folder in the scene's case: as in the log ({folders}, {kept})")
+
+    print("-- T4.24 an export log on its own, the scene is on its case already")
+    own = dict(ventricle_import_dir=str(case / "STL"))
+    single = tmp / "single" / "gvr_settings.json"
+    folders, kept = load(foreign_log(single, "export", ventricle_export_dir=gone, plot_input_path=gone, **own))
+    check(folders == ("kept", "kept") and f"files.export_dir: folder '{gone}' not found" in kept,
+          f"its Export folder is not on this computer: the scene's folder stays, not the log's ({folders}, {kept})")
+    folders, kept = load(foreign_log(single, "export", ventricle_export_dir=str(case / "results"),
+                                     plot_input_path=str(case / "results"), **own))
+    check(folders == (folder(case / "results"), folder(case / "results")),
+          f"its Export folder was in the case folder: set, even if it does not exist yet ({folders}, {kept})")
+
+    print("-- T4.24 the same case, Processed geometries is not on this computer")
+    not_found = f"comparison.plot_input_path: folder '{compare}' not found"
+    folders, kept = load(foreign_log(case / SESSION, plot_input_path=compare))
+    check(folders == (folder(case / "export"), "kept") and not_found in kept,
+          f"the scene's folder stays ({folders}, {kept})")
+    folders, kept = load(foreign_log(case / SESSION, ventricle_export_dir=gone, plot_input_path=compare))
+    check(folders == ("kept", "kept") and not_found in kept and f"files.export_dir: folder '{gone}' not found" in kept,
+          f"also if the Export folder is not either ({folders}, {kept})")
+
+
+def test_old_export_folder(tmp) -> None:
+    tmp = Path(tmp) / "old_export"
+    case = make_case(tmp, "CaseA", LANDMARKS)
+    other = make_case(tmp, "CaseX", LANDMARKS_X)
+    exports = tmp / "Exports"
+    (exports / "CaseA").mkdir(parents=True)
+
+    print("-- T4.25 'Switch' and the log names the folder the scene exports to, outside its case folder")
+    (tmp / "blend" / "export").mkdir(parents=True)
+    for name in ("//export/", str(exports)):
+        both = dict(ventricle_export_dir=name, plot_input_path=name)
+        folders, plan = switch_values(foreign_log(case / SESSION, **both), scene_on(other) | both, blend_in(tmp / "blend"))
+        check(folders == (folder(case / "STL"), "//", "//") and SET_EXPORT in plan.todo,
+              f"{Path(name).name}: '//' and To do, so no export overwrites the old case ({folders}, {plan.todo})")
+        q = ls.plan_load(foreign_log(case / SESSION, **both), scene_on(other) | both, blend_in(tmp / "blend"))
+        check(("Export folder", "//  (not set: set it after loading)") in q.switch_folders,
+              f"the window does not call it 'not found', it is there ({q.switch_folders})")
+
+    print("-- T4.25 the same log once more: no question, but 'Settings loaded' shows that the Export folder changes")
+    log = foreign_log(case / SESSION, ventricle_export_dir=str(exports), plot_input_path=str(exports))
+    after_switch = scene_on(case) | {"ventricle_export_dir": "//", "plot_input_path": "//"}
+    changed = f"The Export folder has changed: '//' -> '{exports}'. Check it before you export."
+    plan = ls.plan_load(log, after_switch, blend_in(tmp / "blend"))
+    check(changed in plan.notes and plan.values.get("ventricle_export_dir") == str(exports),
+          f"the old and the new folder ({plan.notes})")
+    for title, export_dir, expected in (
+            ("the same folder in another spelling", A_CASE + "\\export\\", folder(case / "export")),
+            ("not set in the log, 'Set the Export folder' is enough", "//", "//"),
+            ("the scene's folder stays", "E:\\Exporte\\A4\\", None)):
+        plan = ls.plan_load(foreign_log(case / SESSION, ventricle_export_dir=export_dir), scene_on(case),
+                            blend_in(tmp / "blend"))
+        check(plan.values.get("ventricle_export_dir") == expected and not any("Export folder" in n for n in plan.notes),
+              f"no such note: {title} ({plan.values.get('ventricle_export_dir')}, {plan.notes})")
+    plan = after_question(foreign_log(case / SESSION), scene_on(other), identity, ls.SWITCH)
+    check(not any("Export folder" in n for n in plan.notes), f"no such note after the question ({plan.notes})")
+    sub = str(exports / "CaseA")
+    folders, _ = switch_values(foreign_log(case / SESSION, ventricle_export_dir=sub, plot_input_path=sub),
+                               scene_on(other) | {"ventricle_export_dir": str(exports)})
+    check(folders[1:] == (sub, sub), f"a folder in it is another export: as in the log ({folders})")
+
+    print("-- T4.25 'Switch' and the folder of the log only starts with the name of the scene's case folder")
+    neighbour = make_case(tmp, "CaseX_2") / "export"
+    folders, _ = switch_values(foreign_log(case / SESSION, ventricle_export_dir=str(neighbour),
+                                           plot_input_path=str(neighbour)), scene_on(other))
+    check(folders[1:] == (str(neighbour), str(neighbour)), f"another case folder: as in the log ({folders})")
+
+    print("-- T4.25 'Switch' with an export log on its own in a folder of the scene's old case")
+    old = tmp / "CaseY"  # its Import folder has another name, else the log would belong to it
+    (old / "STL_Y").mkdir(parents=True)
+    scene = scene_on(other) | {"ventricle_import_dir": str(old / "STL_Y"), "ventricle_export_dir": str(exports)}
+    for place in (old / "template", exports):
+        for export_dir, expected in (("E:\\Exporte\\A4\\", "//"), (str(case / "results"), folder(case / "results"))):
+            log = foreign_log(place / "gvr_settings.json", "export", ventricle_import_dir=str(case / "STL"),
+                              ventricle_export_dir=export_dir, plot_input_path=export_dir)
+            folders, plan = switch_values(log, scene)
+            check(folders == (str(case / "STL"), expected, expected) and (SET_EXPORT in plan.todo) == (expected == "//"),
+                  f"in {place.name}: never the folder of the log ({folders}, {plan.todo})")
+
+
 def test_switch_folders(tmp) -> None:
     print("-- T4.14 'Switch' with an Export folder outside the case folder that is not on this computer")
     case = make_case(Path(tmp) / "outside", "CaseA", LANDMARKS)
@@ -503,17 +794,16 @@ def test_switch_folders(tmp) -> None:
     check(plan.values.get("ventricle_export_dir") == "//" and plan.values.get("plot_input_path") == "//",
           f"Export folder and Processed geometries become '//', the scene's folders never stay "
           f"({plan.values.get('ventricle_export_dir')}, {plan.values.get('plot_input_path')})")
-    check("Set the Export folder" in plan.todo
-          and "Set the Processed geometries folder (empty: the Export folder is used)" in plan.todo
+    check(plan.todo.count("Set the Export folder") == 1 and not any("Processed geometries" in t for t in plan.todo)
           and not any("files." in k or "plot_input_path" in k for k in plan.kept),
-          f"To do: set both folders, nothing kept ({plan.todo})")
+          f"To do: only the Export folder, Processed geometries follows it; nothing kept ({plan.todo})")
 
     print("-- T4.14 an empty Processed geometries folder is not missing: it means the Export folder")
     log = foreign_log(case / "Session_Logs" / "session_2026-11-20_14-00-00.json", plot_input_path="")
     q = ls.plan_load(log, scene_on(other), identity)
     check(q.derived and not any(line.startswith("  Processed geometries") for line in q.lines())
           and ("Processed geometries", "") in q.switch_folders,
-          f"not listed under 'not on this computer', kept empty after 'Switch' ({q.lines()})")
+          f"not listed as not used, kept empty after 'Switch' ({q.lines()})")
 
     print("-- T4.14 an Export folder in the case folder that does not exist yet")
     log = foreign_log(case / "Session_Logs" / "session_2026-11-20_14-00-00.json",
@@ -727,6 +1017,12 @@ def main() -> int:
         test_stay(tmp)
         test_moved_case_export_log(tmp)
         test_no_switch(tmp)
+        test_renamed_copy(tmp)
+        test_export_folder(tmp)
+        test_processed_geometries(tmp)
+        test_log_in_wrong_case(tmp)
+        test_same_case_folders(tmp)
+        test_old_export_folder(tmp)
         test_switch_folders(tmp)
         test_blend_folder(tmp)
         test_choice_labels(tmp)
