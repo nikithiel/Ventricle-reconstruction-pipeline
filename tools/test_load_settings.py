@@ -954,29 +954,34 @@ def test_stay(tmp) -> None:
 
 
 def test_session_log_on_close(tmp) -> None:
-    print("-- T4.19 closing Blender: the session log keeps the last state with a valid Import folder")
+    print("-- T4.19 closing Blender: the session log gets the last state with a valid Import folder")
     sl = real_session_log()
-    timers, at_exit = [], []
+    timers = []
     sl.bpy.app = types.SimpleNamespace(timers=types.SimpleNamespace(
         is_registered=lambda f: f in timers, register=lambda f, **_: timers.append(f), unregister=timers.remove))
-    fake_atexit = types.SimpleNamespace(register=at_exit.append, unregister=lambda f: None)
-    for i, no_case in enumerate(("//", str(Path(tmp) / "gone" / "STL"))):
+    # (Import folder at the end or None for the case, timer step after the last change, approach in the log)
+    for i, (end, step, approach) in enumerate((("//", True, 5), (str(Path(tmp) / "gone" / "STL"), True, 5),
+                                               ("//", False, 5), (None, False, 3))):
         case = make_case(Path(tmp) / f"close{i}", "CaseA")
         scene = mock_scene(case)
         sl.bpy.context = types.SimpleNamespace(scene=scene)
-        with mock.patch.object(sl, "atexit", fake_atexit):
-            sl.start_session_logging("2.3")
-            timers[0]()  # a timer step on the case
-            scene.ventricle_import_dir, scene.approach = no_case, 3  # then the scene leaves it
+        sl.start_session_logging("2.3")
+        timers[0]()  # a timer step on the case
+        scene.ventricle_import_dir, scene.approach = end or scene.ventricle_import_dir, 3
+        if step:
             timers[0]()
-            at_exit[-1]()  # Blender closes
-            sl.stop_session_logging()
+        sl.stop_session_logging()  # Blender unregisters the add-ons before it quits
         logs = list((case / "Session_Logs").glob("*.json"))
         data = json.loads(logs[0].read_text(encoding="utf-8")) if len(logs) == 1 else {}
         check("closed_at" in data.get("meta", {}) and data["files"]["import_dir"] == str(case / "STL"),
-              f"Import folder {no_case} at the end: the log still names its case ({data.get('files')})")
-        check(data.get("pipeline", {}).get("approach") == 5,
-              "and does not get the settings of the scene without a case")
+              f"Import folder {end or 'of the case'} at the end: the log is closed and names its case ({data.get('files')})")
+        check(data.get("pipeline", {}).get("approach") == approach and not timers,
+              "a change right before closing is in the log, but not the settings of a scene without a case")
+    sl.start_session_logging("2.3")
+    timers[0]()
+    case.rename(case.with_name("CaseA_renamed"))
+    sl.stop_session_logging()
+    check(not case.exists(), "a case folder renamed while Blender runs does not come back on closing")
 
 
 def registered_properties() -> set:

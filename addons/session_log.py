@@ -9,14 +9,12 @@ Replaces the manual Excel bookkeeping of the addon settings. Three triggers writ
 <case_dir> is one level above the import folder, the same place where
 resolve_raw_and_settings_paths() in the main addon looks for inputPython.txt.
 
-Blender has no quit handler, so trigger C is built from two parts: a bpy.app timer keeps a
-bpy-free snapshot of the settings up to date (and already writes it to disk, which doubles as
-crash protection), and an atexit handler flushes that cached snapshot one last time. The atexit
-path must never touch bpy: during Py_Finalize() bpy.data and bpy.context are already partly
-torn down.
+Blender has no quit handler, so trigger C is built from two parts: a bpy.app timer writes the
+settings to disk whenever they changed (which doubles as crash protection), and
+stop_session_logging() writes them one last time. Blender unregisters all addons before it quits,
+while bpy still works. Do not use atexit for this: it only runs after the addon is unregistered.
 """
 
-import atexit
 import json
 import math
 import os
@@ -75,7 +73,7 @@ def _dumps(payload):
 
 
 def write_json(path, data):
-    """Write data to path atomically. Never raises, never touches bpy (atexit-safe)."""
+    """Write data to path atomically. Never raises, never touches bpy."""
     tmp = str(path) + ".tmp"
     try:
         payload = dict(data)
@@ -289,7 +287,7 @@ def write_rotation_log(scene, rotated_dir, rotation_result):
 
 
 # ---------------------------------------------------------------------------
-# Trigger C: session logging (timer keeps the snapshot fresh, atexit flushes it)
+# Trigger C: session logging (a timer writes changes, stop_session_logging writes the last state)
 # ---------------------------------------------------------------------------
 
 _state = {
@@ -320,7 +318,7 @@ def _tick():
                                            addon_version=_state["addon_version"])
             path = resolve_session_log_path(scene, _state["stamp"])
             if path:
-                # Keep the last good path and its settings for the atexit flush: a scene without a
+                # Keep the last good path and its settings for the last write: a scene without a
                 # valid Import folder must not overwrite the log of the case it had before.
                 _state["path"] = path
                 _state["snapshot"] = snapshot
@@ -337,13 +335,13 @@ def _tick():
     return TICK_INTERVAL  # Must always be a float, otherwise Blender drops the timer.
 
 
-def _flush_atexit():
-    """Final write on interpreter shutdown. Must not touch bpy: it is already torn down."""
+def _write_closed():
+    """Final write: the last state with a valid case folder, marked with 'closed_at'."""
     try:
         snapshot = _state.get("snapshot")
         path = _state.get("path")
-        if not snapshot or not path:
-            return
+        if not snapshot or not path or not os.path.isdir(os.path.dirname(path)):
+            return  # no case yet, or its folder was renamed or deleted: do not create it again
         data = dict(snapshot)
         meta = dict(data.get("meta") or {})
         meta["closed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -361,18 +359,16 @@ def start_session_logging(addon_version=""):
                   snapshot=None, path=None, last_written=None, warned=False)
     if not bpy.app.timers.is_registered(_tick):
         bpy.app.timers.register(_tick, first_interval=TICK_INTERVAL, persistent=True)
-    atexit.unregister(_flush_atexit)
-    atexit.register(_flush_atexit)
 
 
 def stop_session_logging():
+    """Called by unregister(), also when Blender quits."""
+    if _state["active"]:
+        _tick()  # changes since the last timer step
+        _write_closed()
     _state["active"] = False
     try:
         if bpy.app.timers.is_registered(_tick):
             bpy.app.timers.unregister(_tick)
-    except Exception:
-        pass
-    try:
-        atexit.unregister(_flush_atexit)
     except Exception:
         pass
