@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""T4: tests for addons/load_settings.py ('Load settings'), runnable without Blender.
+"""T4: tests for addons/load_settings.py ('Load settings') and the session log, runnable without Blender.
 
   python tools/test_load_settings.py
 
@@ -20,6 +20,7 @@ import tempfile
 import time
 import types
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "addons"))
@@ -662,6 +663,32 @@ def test_stay(tmp) -> None:
           f"the status line names the valve sizes, not the landmarks ({status})")
 
 
+def test_session_log_on_close(tmp) -> None:
+    print("-- T4.19 closing Blender: the session log keeps the last state with a valid Import folder")
+    sl = real_session_log()
+    timers, at_exit = [], []
+    sl.bpy.app = types.SimpleNamespace(timers=types.SimpleNamespace(
+        is_registered=lambda f: f in timers, register=lambda f, **_: timers.append(f), unregister=timers.remove))
+    fake_atexit = types.SimpleNamespace(register=at_exit.append, unregister=lambda f: None)
+    for i, no_case in enumerate(("//", str(Path(tmp) / "gone" / "STL"))):
+        case = make_case(Path(tmp) / f"close{i}", "CaseA")
+        scene = mock_scene(case)
+        sl.bpy.context = types.SimpleNamespace(scene=scene)
+        with mock.patch.object(sl, "atexit", fake_atexit):
+            sl.start_session_logging("2.3")
+            timers[0]()  # a timer step on the case
+            scene.ventricle_import_dir, scene.approach = no_case, 3  # then the scene leaves it
+            timers[0]()
+            at_exit[-1]()  # Blender closes
+            sl.stop_session_logging()
+        logs = list((case / "Session_Logs").glob("*.json"))
+        data = json.loads(logs[0].read_text(encoding="utf-8")) if len(logs) == 1 else {}
+        check("closed_at" in data.get("meta", {}) and data["files"]["import_dir"] == str(case / "STL"),
+              f"Import folder {no_case} at the end: the log still names its case ({data.get('files')})")
+        check(data.get("pipeline", {}).get("approach") == 5,
+              "and does not get the settings of the scene without a case")
+
+
 def registered_properties() -> set:
     """Keys of scene_properties in the main addon, read from its source without Blender."""
     tree = ast.parse((REPO / "addons/geometrical_heart_reconstruction.py").read_text(encoding="utf-8"))
@@ -704,6 +731,7 @@ def main() -> int:
         test_blend_folder(tmp)
         test_choice_labels(tmp)
         test_path_forms(tmp)
+        test_session_log_on_close(tmp)
     test_property_names()
     print()
     print(f"{len(FAILURES)} failure(s)" if FAILURES else "all checks passed")

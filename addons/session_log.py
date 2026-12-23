@@ -319,9 +319,11 @@ def _tick():
             snapshot = build_full_settings(scene, trigger="session_close",
                                            addon_version=_state["addon_version"])
             path = resolve_session_log_path(scene, _state["stamp"])
-            _state["snapshot"] = snapshot
             if path:
-                _state["path"] = path  # Keep the last good path for the atexit flush.
+                # Keep the last good path and its settings for the atexit flush: a scene without a
+                # valid Import folder must not overwrite the log of the case it had before.
+                _state["path"] = path
+                _state["snapshot"] = snapshot
                 # 'written_at' is stamped by write_json, so unchanged settings compare equal
                 # and the timer stays silent instead of rewriting the file every tick.
                 if snapshot != _state["last_written"] and write_json(path, snapshot):
